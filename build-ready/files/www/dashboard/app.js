@@ -12,6 +12,9 @@
 		pollMs: 2000,
 		pollTimer: null,
 		polling: false,
+		pollStartedAt: 0,
+		autoReloginTried: false,
+		reconnectWatch: null,
 		activeTab: 'overview',
 		clientFilter: 'online',
 		showAllBands: false,
@@ -62,18 +65,27 @@
 	}
 
 	// ==================== UBUS RPC ====================
-	async function ubusCall(object, method, params = {}, sidOverride = null) {
+	async function ubusCall(object, method, params = {}, sidOverride = null, timeoutMs = 8000) {
 		const sid = sidOverride !== null ? sidOverride : (state.sid || '00000000000000000000000000000000');
-		const resp = await fetch(UBUS_URL, {
-			method: 'POST',
-			headers: { 'Content-Type': 'application/json' },
-			body: JSON.stringify({
-				jsonrpc: '2.0',
-				id: state.rpcId++,
-				method: 'call',
-				params: [sid, object, method, params]
-			})
-		});
+		const ctrl = new AbortController();
+		const timer = setTimeout(() => ctrl.abort(), timeoutMs);
+		let resp;
+		try {
+			resp = await fetch(UBUS_URL, {
+				method: 'POST',
+				cache: 'no-store',
+				signal: ctrl.signal,
+				headers: { 'Content-Type': 'application/json' },
+				body: JSON.stringify({
+					jsonrpc: '2.0',
+					id: state.rpcId++,
+					method: 'call',
+					params: [sid, object, method, params]
+				})
+			});
+		} finally {
+			clearTimeout(timer);
+		}
 		if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
 		const data = await resp.json();
 		if (data.error) {
@@ -334,8 +346,31 @@
 		const totalBw = (parseFloat(lte.bw) || 0) + (is5g ? (parseFloat(nr.dl_bw) || 0) : 0);
 		$('hero-spectrum').textContent = totalBw > 0 ? `${bandsTxt} · ${totalBw}MHz` : (bandsTxt || '—');
 		$('hero-operator').textContent = operator;
-		$('hero-wan-ip').textContent = (net5g.ipv4 && net5g.ipv4[0]) ? net5g.ipv4[0].split('/')[0] : '—';
+		const wanIp = (net5g.ipv4 && net5g.ipv4[0]) ? net5g.ipv4[0].split('/')[0] : '';
+		$('hero-wan-ip').textContent = wanIp || '—';
 		$('hero-uptime-line').textContent = net5g.up ? `Kết nối 5G: ${fmtUptime(net5g.uptime)}` : 'Chưa kết nối 5G';
+
+		if (state.reconnectWatch) {
+			const rw = state.reconnectWatch;
+			const elapsed = Date.now() - rw.startedAt;
+			if (!net5g.up || !wanIp) {
+				rw.sawDown = true;
+			} else if (rw.sawDown || (wanIp && wanIp !== rw.oldIp) || elapsed > 5000) {
+				state.reconnectWatch = null;
+				toast(`Đã kết nối lại 5G · IP WAN: ${wanIp}`, 'ok');
+				loadModemInfo();
+				if (rw.hadPubIp) {
+					$('hero-pub-ip').textContent = 'Đang cập nhật IP Public...';
+					ubusCall('luci.modem5g', 'public_ip', {}, null, 12000).then((r) => {
+						$('hero-pub-ip').textContent = r.ok ? `Public: ${r.ip}${r.city ? ' (' + r.city + ')' : ''}` : '';
+					}).catch(() => {
+						$('hero-pub-ip').textContent = '';
+					});
+				}
+			} else if (elapsed > 30000) {
+				state.reconnectWatch = null;
+			}
+		}
 
 		// Live Speed
 		const nowMs = Date.now();
@@ -828,13 +863,34 @@
 	}
 
 	async function pollOnce(manual = false) {
-		if (state.polling || !state.sid) return;
+		if (!state.sid) return;
+		if (state.polling) {
+			if (Date.now() - state.pollStartedAt < 10000) return;
+			state.polling = false;
+		}
 		state.polling = true;
+		state.pollStartedAt = Date.now();
 		if (manual) $('btn-refresh').classList.add('spinning');
 		try {
-			renderStatus(await ubusCall('luci.modem5g', 'status'));
+			const d = await ubusCall('luci.modem5g', 'status', {}, null, 6000);
+			state.autoReloginTried = false;
+			renderStatus(d);
 			$('live-dot').className = state.pollMs > 0 ? 'pulse-dot' : 'pulse-dot paused';
 		} catch (e) {
+			if (e && (e.ubusCode === 6 || e.code === -32002) && !state.autoReloginTried) {
+				state.autoReloginTried = true;
+				try {
+					await loginUbus('root', '');
+					const d = await ubusCall('luci.modem5g', 'status', {}, null, 6000);
+					state.autoReloginTried = false;
+					renderStatus(d);
+					$('live-dot').className = state.pollMs > 0 ? 'pulse-dot' : 'pulse-dot paused';
+					return;
+				} catch (re) {
+					handleRpcError(re);
+					return;
+				}
+			}
 			$('live-dot').className = 'pulse-dot err';
 			handleRpcError(e);
 		} finally {
@@ -988,7 +1044,7 @@
 			btn.disabled = true;
 			$('hero-pub-ip').textContent = 'Đang kiểm tra IP...';
 			try {
-				const r = await ubusCall('luci.modem5g', 'public_ip');
+				const r = await ubusCall('luci.modem5g', 'public_ip', {}, null, 12000);
 				if (r.ok) {
 					$('hero-pub-ip').textContent = `Public: ${r.ip}${r.city ? ' (' + r.city + ')' : ''}`;
 					toast(`IP Public: ${r.ip}`, 'ok');
@@ -996,6 +1052,9 @@
 					$('hero-pub-ip').textContent = '';
 					toast('Không kiểm tra được IP Public', 'err');
 				}
+			} catch (e) {
+				$('hero-pub-ip').textContent = '';
+				toast('Lỗi kiểm tra IP Public', 'err');
 			} finally {
 				btn.disabled = false;
 			}
@@ -1006,7 +1065,7 @@
 			btn.disabled = true;
 			$('quick-ping-label').textContent = '...';
 			try {
-				const r = await ubusCall('luci.modem5g', 'ping_test', { host: '1.1.1.1', count: 3 });
+				const r = await ubusCall('luci.modem5g', 'ping_test', { host: '1.1.1.1', count: 3 }, null, 20000);
 				if (r.ok) {
 					$('quick-ping-label').textContent = `${r.avg_ms.toFixed(0)} ms`;
 					toast(`Ping 1.1.1.1: ${r.avg_ms.toFixed(1)} ms (loss ${r.loss}%)`, 'ok');
@@ -1014,6 +1073,9 @@
 					$('quick-ping-label').textContent = 'Lỗi';
 					toast('Ping thất bại', 'err');
 				}
+			} catch (e) {
+				$('quick-ping-label').textContent = 'Lỗi';
+				toast('Ping hết thời gian chờ', 'err');
 			} finally {
 				btn.disabled = false;
 			}
@@ -1288,7 +1350,7 @@
 				const r = await ubusCall('luci.modem5g', 'sms_send', {
 					phone: $('sms-phone').value.trim(),
 					message: $('sms-body').value.trim()
-				});
+				}, null, 28000);
 				if (r.ok) {
 					toast('Đã gửi SMS thành công!', 'ok');
 					$('sms-body').value = '';
@@ -1315,8 +1377,10 @@
 			btn.disabled = true;
 			$('ussd-out').textContent = 'Đang gửi USSD...';
 			try {
-				const r = await ubusCall('luci.modem5g', 'ussd', { code: $('ussd-code').value.trim() });
+				const r = await ubusCall('luci.modem5g', 'ussd', { code: $('ussd-code').value.trim() }, null, 20000);
 				$('ussd-out').textContent = r.output || r.error || '(Không có phản hồi)';
+			} catch (e) {
+				$('ussd-out').textContent = 'Lỗi hoặc hết thời gian chờ USSD';
 			} finally { btn.disabled = false; }
 		});
 
@@ -1330,7 +1394,7 @@
 			btn.disabled = true;
 			$('ping-out').textContent = 'Đang ping...';
 			try {
-				const r = await ubusCall('luci.modem5g', 'ping_test', { host: $('ping-host').value.trim(), count: 4 });
+				const r = await ubusCall('luci.modem5g', 'ping_test', { host: $('ping-host').value.trim(), count: 4 }, null, 20000);
 				$('ping-out').textContent = r.raw || r.error || 'Lỗi';
 				if (r.ok) {
 					$('ping-stats').classList.remove('hidden');
@@ -1339,6 +1403,8 @@
 					$('p-max').textContent = `${r.max_ms.toFixed(0)}ms`;
 					$('p-loss').textContent = `${r.loss}%`;
 				}
+			} catch (e) {
+				$('ping-out').textContent = 'Lỗi hoặc hết thời gian chờ Ping';
 			} finally { btn.disabled = false; }
 		});
 
@@ -1352,8 +1418,10 @@
 			btn.disabled = true;
 			$('at-out').textContent = `> ${cmd}\nĐang chạy...`;
 			try {
-				const r = await ubusCall('luci.modem5g', 'at_exec', { cmd });
+				const r = await ubusCall('luci.modem5g', 'at_exec', { cmd }, null, 15000);
 				$('at-out').textContent = `> ${cmd}\n\n${r.ok ? (r.output || 'OK') : (r.error || 'Lỗi')}`;
+			} catch (e) {
+				$('at-out').textContent = `> ${cmd}\n\nLỗi hoặc hết thời gian chờ AT`;
 			} finally { btn.disabled = false; }
 		});
 		$('btn-at-copy').addEventListener('click', async () => {
@@ -1369,6 +1437,17 @@
 		document.querySelectorAll('.action-tile').forEach((b) => {
 			b.addEventListener('click', () => triggerAction(b.dataset.action));
 		});
+
+		const resumePolling = () => {
+			if (!state.sid) return;
+			if (state.polling && Date.now() - state.pollStartedAt > 5000) state.polling = false;
+			pollOnce(false);
+			if (state.pollMs > 0 && !state.pollTimer) startPolling();
+		};
+		window.addEventListener('online', resumePolling);
+		document.addEventListener('visibilitychange', () => {
+			if (document.visibilityState === 'visible') resumePolling();
+		});
 	}
 
 	async function triggerAction(name) {
@@ -1379,11 +1458,34 @@
 		};
 		const [title, msg] = labels[name] || ['Xác nhận', 'Thực hiện?'];
 		if (!await confirmDialog(title, msg)) return;
+
+		const qBtn = $('btn-quick-reconnect');
+		const oldWanIp = state.lastStatus?.networks?.['5G']?.ipv4?.[0]?.split('/')[0] || '';
+		const hadPubIp = !!$('hero-pub-ip').textContent.trim();
+		if (name === 'reconnect_5g' && qBtn) {
+			qBtn.disabled = true;
+			qBtn.textContent = 'Đang đổi...';
+			$('hero-pub-ip').textContent = '';
+			state.lastNet = null;
+			state.reconnectWatch = { oldIp: oldWanIp, hadPubIp, sawDown: false, startedAt: Date.now() };
+		}
+
 		try {
-			const r = await ubusCall('luci.modem5g', 'action', { name });
+			const r = await ubusCall('luci.modem5g', 'action', { name }, null, 10000);
 			toast(r.message || r.error || 'Đã thực thi', r.ok ? 'ok' : 'err');
 		} catch (e) {
 			toast('Đã gửi lệnh', 'warn');
+		} finally {
+			if (name === 'reconnect_5g' && qBtn) {
+				qBtn.disabled = false;
+				qBtn.textContent = 'Đổi IP';
+			}
+		}
+
+		if (name === 'reconnect_5g') {
+			if (state.pollMs > 0 && !state.pollTimer) startPolling();
+			[1500, 3500, 6000, 9000, 13000].forEach((ms) => setTimeout(() => pollOnce(true), ms));
+			setTimeout(() => loadModemInfo(), 8500);
 		}
 	}
 

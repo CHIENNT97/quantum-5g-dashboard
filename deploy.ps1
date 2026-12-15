@@ -45,7 +45,7 @@ rm -rf /www/luci-static/resources/view/modem5g
 rm -rf /www/5g
 mkdir -p /www/5g
 cat > /www/5g/index.html <<'__REDIR__'
-<!DOCTYPE html><html><head><meta http-equiv="refresh" content="0;url=/dashboard/"></head><body><a href="/dashboard/">Quantum 5G Dashboard</a></body></html>
+<!DOCTYPE html><html><head><meta charset="UTF-8"><meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate"><meta http-equiv="Pragma" content="no-cache"><meta http-equiv="Expires" content="0"><meta http-equiv="refresh" content="0;url=/dashboard/"></head><body><a href="/dashboard/">Quantum 5G Dashboard</a></body></html>
 __REDIR__
 
 # Make Dashboard the default page when opening router IP directly (keep LuCI at /cgi-bin/luci/)
