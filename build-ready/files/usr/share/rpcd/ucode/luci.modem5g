@@ -1,0 +1,1457 @@
+// Quantum 5G CPE v3 (Sierra Wireless EM9191 / ImmortalWrt) Dashboard Backend
+// Native rpcd-mod-ucode module: /usr/share/rpcd/ucode/luci.modem5g
+
+'use strict';
+
+import { readfile, writefile, unlink, popen, access, lsdir } from 'fs';
+import { connect } from 'ubus';
+import { cursor } from 'uci';
+
+const BLOCKED_DB = '/etc/q5g-blocked.json';
+const BLOCKED_NFT = '/etc/nftables.d/90-q5g-block.nft';
+const TTL_CONF = '/etc/q5g-ttl.json';
+const TTL_NFT = '/etc/nftables.d/91-q5g-ttl.nft';
+const WD_CONF = '/etc/q5g-watchdog.conf';
+
+function read_wd_conf() {
+	const raw = readfile(WD_CONF) ?? '';
+	let card = true, modem = true, interval = 30;
+	let m;
+	if ((m = match(raw, /AUTO_REBOOT_CARD=([01])/))) card = (m[1] == '1');
+	if ((m = match(raw, /AUTO_REBOOT_MODEM=([01])/))) modem = (m[1] == '1');
+	if ((m = match(raw, /INTERVAL=([0-9]+)/))) {
+		interval = int(m[1]);
+		if (interval < 5) interval = 5;
+		if (interval > 300) interval = 300;
+	}
+	return { auto_reboot_card: card, auto_reboot_modem: modem, interval };
+}
+
+function write_wd_conf(card, modem, interval) {
+	let iv = int(interval ?? 30);
+	if (iv < 5) iv = 5;
+	if (iv > 300) iv = 300;
+	writefile(WD_CONF, `AUTO_REBOOT_CARD=${card ? 1 : 0}\nAUTO_REBOOT_MODEM=${modem ? 1 : 0}\nINTERVAL=${iv}\n`);
+}
+
+function shellquote(s) {
+	return `'${replace(s ?? '', "'", "'\\''")}'`;
+}
+
+function run_cmd(cmd) {
+	const p = popen(cmd);
+	if (!p) return '';
+	const out = p.read('all') ?? '';
+	p.close();
+	return out;
+}
+
+function parse_num(s) {
+	if (s == null) return null;
+	const t = trim('' + s);
+	if (!length(t) || t == '--' || t == '---' || t == 'N/A') return null;
+	const m = match(t, /^[-+]?[0-9]+(\.[0-9]+)?/);
+	if (!m) return null;
+	return +m[0];
+}
+
+function safe_json(s) {
+	if (!s || !length(trim(s))) return null;
+	try {
+		return json(s);
+	} catch (e) {
+		return null;
+	}
+}
+
+function find_modem_index() {
+	const out = run_cmd('mmcli -L -J 2>/dev/null');
+	const j = safe_json(out);
+	const list = j?.['modem-list'];
+	if (type(list) == 'array' && length(list) > 0) {
+		const m = match(list[0], /\/([0-9]+)$/);
+		if (m) return m[1];
+	}
+	return '0';
+}
+
+function detect_at_port() {
+	if (access('/dev/ttyUSB0', 'r')) return '/dev/ttyUSB0';
+	const idx = find_modem_index();
+	const out = run_cmd(`mmcli -m ${idx} -J 2>/dev/null`);
+	const j = safe_json(out);
+	const ports = j?.modem?.generic?.ports;
+	if (type(ports) == 'array') {
+		for (let p in ports) {
+			const m = match(p, /^(tty[A-Za-z0-9]+)[ \t]*\(at\)/);
+			if (m && access('/dev/' + m[1], 'r'))
+				return '/dev/' + m[1];
+		}
+	}
+	for (let d in ['/dev/ttyUSB1', '/dev/ttyUSB2', '/dev/ttyACM0']) {
+		if (access(d, 'r')) return d;
+	}
+	return '/dev/ttyUSB0';
+}
+
+function at_query(port, cmd) {
+	const out = access('/usr/bin/sms_tool', 'x')
+		? run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} at ${shellquote(cmd)} 2>/dev/null`)
+		: run_cmd(`flock /tmp/q5g-at.lock sh -c 'printf "%s\\n" "$1" | atinout - "$2" - 2>/dev/null' _ ${shellquote(cmd)} ${shellquote(port)}`);
+	return replace(out, /\r/g, '');
+}
+
+function parse_gstatus(raw) {
+	const g = {
+		temperature: null,
+		mode: null,
+		system_mode: null,
+		ps_state: null,
+		emm_state: null,
+		rrc_state: null,
+		ims_reg: null,
+		ims_srv: null,
+		lte_band: null,
+		lte_bw: null,
+		lte_rx_chan: null,
+		lte_tx_chan: null,
+		lte_tx_power: null,
+		lte_rsrq: null,
+		lte_sinr: null,
+		lte_tac_hex: null,
+		lte_tac_dec: null,
+		lte_cell_hex: null,
+		lte_cell_dec: null,
+		lte_enb_id: null,
+		lte_sector_id: null,
+		pcc_rx: [],
+		nr_band: null,
+		nr_bw: null,
+		nr_tx_power: null,
+		nr_tx_chan: null,
+		nr_rx_chan: null,
+		nr_rsrp: null,
+		nr_rsrq: null,
+		nr_sinr: null
+	};
+	if (!raw || !length(raw)) return g;
+
+	let m;
+	if ((m = match(raw, /Temperature:[ \t]*([-0-9.]+)/))) g.temperature = parse_num(m[1]);
+	if ((m = match(raw, /Mode:[ \t]*([^\t\n]+)/))) g.mode = trim(m[1]);
+	if ((m = match(raw, /System mode:[ \t]*([^\t\n]+)/))) g.system_mode = trim(m[1]);
+	if ((m = match(raw, /PS state:[ \t]*([^\t\n]+)/))) g.ps_state = trim(m[1]);
+	if ((m = match(raw, /EMM state:[ \t]*([^\n]+)/))) g.emm_state = trim(replace(m[1], /[ \t]+/g, ' '));
+	if ((m = match(raw, /RRC state:[ \t]*([^\n]+)/))) g.rrc_state = trim(m[1]);
+	if ((m = match(raw, /IMS reg state:[ \t]*([^\t\n]+)/))) g.ims_reg = trim(m[1]);
+	if ((m = match(raw, /IMS Srv State:[ \t]*([^\n]+)/))) g.ims_srv = trim(m[1]);
+
+	if ((m = match(raw, /LTE band:[ \t]*([A-Za-z0-9]+)/))) g.lte_band = m[1];
+	if ((m = match(raw, /LTE bw:[ \t]*([0-9.]+[ \t]*MHz)/i))) g.lte_bw = trim(m[1]);
+	if ((m = match(raw, /LTE Rx chan:[ \t]*([0-9]+)/))) g.lte_rx_chan = parse_num(m[1]);
+	if ((m = match(raw, /LTE Tx chan:[ \t]*([0-9]+)/))) g.lte_tx_chan = parse_num(m[1]);
+	if ((m = match(raw, /PCC Tx Power:[ \t]*([-0-9.]+)/))) g.lte_tx_power = parse_num(m[1]);
+	if ((m = match(raw, /TAC:[ \t]*([0-9A-Fa-f]+)[ \t]*\(([0-9]+)\)/))) {
+		g.lte_tac_hex = m[1];
+		g.lte_tac_dec = parse_num(m[2]);
+	}
+	if ((m = match(raw, /Cell ID:[ \t]*([0-9A-Fa-f]+)[ \t]*\(([0-9]+)\)/))) {
+		g.lte_cell_hex = m[1];
+		g.lte_cell_dec = parse_num(m[2]);
+		if (g.lte_cell_dec != null) {
+			g.lte_enb_id = (g.lte_cell_dec >> 8);
+			g.lte_sector_id = (g.lte_cell_dec & 255);
+		}
+	}
+	if ((m = match(raw, /\nRSRQ \(dB\):[ \t]*([-0-9.]+)/))) g.lte_rsrq = parse_num(m[1]);
+	if ((m = match(raw, /\nSINR \(dB\):[ \t]*([-0-9.]+)/))) g.lte_sinr = parse_num(m[1]);
+
+	for (let i = 0; i < 4; i++) {
+		const rssi_m = match(raw, regexp(`PCC Rx${i} RSSI:[ \t]*([-0-9.]+|---)`));
+		const rsrp_m = match(raw, regexp(`PCC Rx${i} RSRP:[ \t]*([-0-9.]+|---)`));
+		push(g.pcc_rx, {
+			id: i,
+			rssi: rssi_m ? parse_num(rssi_m[1]) : null,
+			rsrp: rsrp_m ? parse_num(rsrp_m[1]) : null
+		});
+	}
+
+	if ((m = match(raw, /NR5G band:[ \t]*([A-Za-z0-9]+)/))) g.nr_band = m[1];
+	if ((m = match(raw, /NR5G bw:[ \t]*([0-9.]+[ \t]*MHz)/i))) g.nr_bw = trim(m[1]);
+	if ((m = match(raw, /NR5G Tx Power:[ \t]*([-0-9.]+)/))) g.nr_tx_power = parse_num(m[1]);
+	if ((m = match(raw, /NR5G Tx chan:[ \t]*([0-9]+)/))) g.nr_tx_chan = parse_num(m[1]);
+	if ((m = match(raw, /NR5G Rx chan:[ \t]*([0-9]+)/))) g.nr_rx_chan = parse_num(m[1]);
+	if ((m = match(raw, /NR5G RSRP \(dBm\):[ \t]*([-0-9.]+)/))) g.nr_rsrp = parse_num(m[1]);
+	if ((m = match(raw, /NR5G RSRQ \(dB\):[ \t]*([-0-9.]+)/))) g.nr_rsrq = parse_num(m[1]);
+	if ((m = match(raw, /NR5G SINR \(dB\):[ \t]*([-0-9.]+)/))) g.nr_sinr = parse_num(m[1]);
+
+	return g;
+}
+
+function parse_nrinfo(raw) {
+	const nr = {
+		mode: null,
+		cell_id: null,
+		band: null,
+		carrier_id: null,
+		dl_bw: null,
+		ul_bw: null,
+		tx_power: null,
+		tx_chan: null,
+		rx_chan: null,
+		dl_mimo: null,
+		ul_mimo: null,
+		rx_rssi: [null, null, null, null],
+		rsrp: null,
+		rsrq: null,
+		sinr: null
+	};
+	if (!raw || !length(raw)) return nr;
+	let m;
+	if ((m = match(raw, /Connectivity Mode:[ \t]*([^\t\n]+)/))) {
+		const cm = trim(m[1]);
+		nr.mode = (cm == '--' || cm == '---' || !length(cm)) ? null : cm;
+	}
+	if ((m = match(raw, /NR5G Cell ID:[ \t]*([0-9A-Fa-f]+)/))) nr.cell_id = m[1];
+	if ((m = match(raw, /NR5G band:[ \t]*([A-Za-z0-9]+)/))) nr.band = m[1];
+	if ((m = match(raw, /NR5G Carrier ID:[ \t]*([0-9]+)/))) nr.carrier_id = parse_num(m[1]);
+	if ((m = match(raw, /NR5G dl bw:[ \t]*([0-9.]+[ \t]*MHz)/i))) nr.dl_bw = trim(m[1]);
+	if ((m = match(raw, /NR5G ul bw:[ \t]*([0-9.]+[ \t]*MHz)/i))) nr.ul_bw = trim(m[1]);
+	if ((m = match(raw, /NR5G Tx Power:[ \t]*([-0-9.]+)/))) nr.tx_power = parse_num(m[1]);
+	if ((m = match(raw, /NR5G Tx chan:[ \t]*([0-9]+)/))) nr.tx_chan = parse_num(m[1]);
+	if ((m = match(raw, /NR5G Rx chan:[ \t]*([0-9]+)/))) nr.rx_chan = parse_num(m[1]);
+	if ((m = match(raw, /NR5G dl MIMO:[ \t]*([0-9]+)/))) nr.dl_mimo = parse_num(m[1]);
+	if ((m = match(raw, /NR5G ul MIMO:[ \t]*([0-9]+)/))) nr.ul_mimo = parse_num(m[1]);
+	if ((m = match(raw, /NR5G RSRP \(dBm\):[ \t]*([-0-9.]+)/))) nr.rsrp = parse_num(m[1]);
+	if ((m = match(raw, /NR5G RSRQ \(dB\):[ \t]*([-0-9.]+)/))) nr.rsrq = parse_num(m[1]);
+	if ((m = match(raw, /NR5G SINR \(dB\):[ \t]*([-0-9.]+)/))) nr.sinr = parse_num(m[1]);
+
+	for (let i = 0; i < 4; i++) {
+		const rm = match(raw, regexp(`Rx${i} RSSI \\(dBm\\):[ \t]*([-0-9.]+)`));
+		if (rm) nr.rx_rssi[i] = parse_num(rm[1]);
+	}
+	return nr;
+}
+
+function parse_lteinfo(raw) {
+	const res = {
+		serving: null,
+		intrafreq: [],
+		interfreq: [],
+		scells: []
+	};
+	if (!raw || !length(raw)) return res;
+
+	let section = '';
+	for (let line in split(raw, '\n')) {
+		const t = trim(line);
+		if (!length(t) || index(t, '!LTEINFO') == 0) continue;
+		if (index(t, 'Serving:') == 0) { section = 'serving'; continue; }
+		if (index(t, 'IntraFreq:') == 0) { section = 'intra'; continue; }
+		if (index(t, 'InterFreq:') == 0) { section = 'inter'; continue; }
+		if (index(t, 'CA SCell') == 0) { section = 'scell'; continue; }
+		if (index(t, 'WCDMA:') == 0) { section = 'wcdma'; continue; }
+
+		const cols = split(t, /\s+/);
+		if (section == 'serving' && length(cols) >= 13) {
+			res.serving = {
+				earfcn: parse_num(cols[0]),
+				mcc: cols[1],
+				mnc: cols[2],
+				tac: cols[3],
+				cid: cols[4],
+				band: parse_num(cols[5]),
+				dl_bw_idx: cols[6],
+				ul_bw_idx: cols[7],
+				snr: parse_num(cols[8]),
+				pci: parse_num(cols[9]),
+				rsrq: parse_num(cols[10]),
+				rsrp: parse_num(cols[11]),
+				rssi: parse_num(cols[12])
+			};
+		} else if (section == 'intra' && length(cols) >= 4) {
+			push(res.intrafreq, {
+				pci: parse_num(cols[0]),
+				rsrq: parse_num(cols[1]),
+				rsrp: parse_num(cols[2]),
+				rssi: parse_num(cols[3])
+			});
+		} else if (section == 'inter' && length(cols) >= 8) {
+			push(res.interfreq, {
+				earfcn: parse_num(cols[0]),
+				pci: parse_num(cols[4]),
+				rsrq: parse_num(cols[5]),
+				rsrp: parse_num(cols[6]),
+				rssi: parse_num(cols[7])
+			});
+		} else if (section == 'scell' && length(cols) >= 12) {
+			push(res.scells, {
+				earfcn: parse_num(cols[0]),
+				scid: cols[1],
+				band: parse_num(cols[2]),
+				state: cols[3],
+				pci: parse_num(cols[8]),
+				rsrp: parse_num(cols[9]),
+				rssi: parse_num(cols[10]),
+				sinr: parse_num(cols[11])
+			});
+		}
+	}
+	return res;
+}
+
+function read_system(uc) {
+	const board = uc ? uc.call('system', 'board') : {};
+	const info = uc ? uc.call('system', 'info') : {};
+
+	// CPU raw ticks from /proc/stat
+	const stat = readfile('/proc/stat') ?? '';
+	let cpu = { total: 0, idle: 0 };
+	const cm = match(stat, /^cpu\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)/);
+	if (cm) {
+		const u = int(cm[1]), n = int(cm[2]), s = int(cm[3]), id = int(cm[4]),
+		      iw = int(cm[5]), irq = int(cm[6]), sirq = int(cm[7]);
+		cpu.total = u + n + s + id + iw + irq + sirq;
+		cpu.idle = id + iw;
+	}
+
+	// CPU temperature
+	let cpu_temp = null;
+	const tf = readfile('/sys/class/thermal/thermal_zone0/temp');
+	if (tf) cpu_temp = int(trim(tf)) / 1000.0;
+
+	// Memory from /proc/meminfo
+	const meminfo = readfile('/proc/meminfo') ?? '';
+	const mem = {};
+	for (let line in split(meminfo, '\n')) {
+		const mm = match(line, /^([A-Za-z0-9_()]+):\s+([0-9]+)/);
+		if (mm) mem[mm[1]] = int(mm[2]) * 1024;
+	}
+
+	// Overlay storage
+	let storage = { total: 0, used: 0, avail: 0, pct: 0 };
+	const df_out = run_cmd('df -k /overlay 2>/dev/null');
+	for (let line in split(df_out, '\n')) {
+		const dm = match(line, /^\S+\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)%/);
+		if (dm) {
+			storage = {
+				total: int(dm[1]) * 1024,
+				used: int(dm[2]) * 1024,
+				avail: int(dm[3]) * 1024,
+				pct: int(dm[4])
+			};
+		}
+	}
+
+	// Conntrack
+	const ct_count = parse_num(readfile('/proc/sys/net/netfilter/nf_conntrack_count'));
+	const ct_max = parse_num(readfile('/proc/sys/net/netfilter/nf_conntrack_max'));
+
+	// Load average from /proc/loadavg
+	let load = [0, 0, 0];
+	const la = split(trim(readfile('/proc/loadavg') ?? ''), /\s+/);
+	if (length(la) >= 3) {
+		load = [+la[0], +la[1], +la[2]];
+	}
+
+	return {
+		model: board?.model ?? 'Quantum 5G CPE v3',
+		board_name: board?.board_name ?? '',
+		hostname: board?.hostname ?? 'ImmortalWrt',
+		kernel: board?.kernel ?? '',
+		release: board?.release?.description ?? '',
+		uptime: info?.uptime ?? 0,
+		localtime: info?.localtime ?? 0,
+		load,
+		cpu,
+		cpu_temp,
+		memory: {
+			total: mem.MemTotal ?? 0,
+			free: mem.MemFree ?? 0,
+			available: mem.MemAvailable ?? 0,
+			buffers: mem.Buffers ?? 0,
+			cached: mem.Cached ?? 0,
+			used: (mem.MemTotal ?? 0) - (mem.MemAvailable ?? mem.MemFree ?? 0),
+			swap_total: mem.SwapTotal ?? 0,
+			swap_free: mem.SwapFree ?? 0
+		},
+		storage,
+		conntrack: { count: ct_count ?? 0, max: ct_max ?? 0 }
+	};
+}
+
+function read_net_devs() {
+	const raw = readfile('/proc/net/dev') ?? '';
+	const devs = {};
+	for (let line in split(raw, '\n')) {
+		const m = match(line, /^\s*([A-Za-z0-9._-]+):\s*([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+[0-9]+\s+[0-9]+\s+[0-9]+\s+[0-9]+\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)\s+([0-9]+)/);
+		if (m) {
+			devs[m[1]] = {
+				rx_bytes: int(m[2]),
+				rx_packets: int(m[3]),
+				rx_errs: int(m[4]),
+				rx_drop: int(m[5]),
+				tx_bytes: int(m[6]),
+				tx_packets: int(m[7]),
+				tx_errs: int(m[8]),
+				tx_drop: int(m[9])
+			};
+		}
+	}
+	return devs;
+}
+
+function read_ports(devs) {
+	const port_names = ['wan', 'eth1', 'lan1', 'lan2', 'lan3'];
+	const ports = [];
+	for (let name in port_names) {
+		const base = '/sys/class/net/' + name;
+		if (!access(base, 'r')) continue;
+		const oper = trim(readfile(base + '/operstate') ?? 'unknown');
+		const carrier = trim(readfile(base + '/carrier') ?? '0');
+		const speed_raw = parse_num(readfile(base + '/speed'));
+		const duplex = trim(readfile(base + '/duplex') ?? '');
+		const d = devs[name] ?? {};
+		push(ports, {
+			name,
+			up: (oper == 'up' || carrier == '1'),
+			operstate: oper,
+			speed: (speed_raw != null && speed_raw > 0) ? speed_raw : 0,
+			duplex,
+			rx_bytes: d.rx_bytes ?? 0,
+			tx_bytes: d.tx_bytes ?? 0
+		});
+	}
+	return ports;
+}
+
+function read_wifi() {
+	const radios = [];
+	for (let iface in [
+		{ dev: 'ra0', band: '2.4 GHz', dat: '/etc/wireless/mediatek/mt7981.dbdc.b0.dat' },
+		{ dev: 'rax0', band: '5 GHz', dat: '/etc/wireless/mediatek/mt7981.dbdc.b1.dat' }
+	]) {
+		if (!access('/sys/class/net/' + iface.dev, 'r')) continue;
+		const info = run_cmd(`iwinfo ${shellquote(iface.dev)} info 2>/dev/null`);
+		const assoc = run_cmd(`iwinfo ${shellquote(iface.dev)} assoclist 2>/dev/null`);
+
+		let ssid = '', channel = '', freq = '', htmode = '', txpower = '', bitrate = '', enc = '', bssid = '';
+		let m;
+		if ((m = match(info, /ESSID:\s*"([^"]*)"/))) ssid = m[1];
+		if ((m = match(info, /Access Point:\s*([0-9A-Fa-f:]+)/))) bssid = m[1];
+		if ((m = match(info, /Channel:\s*([0-9]+)\s*\(([^)]+)\)/))) { channel = m[1]; freq = m[2]; }
+		if ((m = match(info, /HT Mode:\s*([A-Za-z0-9]+)/))) htmode = m[1];
+		if ((m = match(info, /Tx-Power:\s*([0-9]+\s*dBm)/))) txpower = m[1];
+		if ((m = match(info, /Bit Rate:\s*([0-9.]+\s*[A-Za-z\/]+)/))) bitrate = m[1];
+		if ((m = match(info, /Encryption:\s*([^\n]+)/))) enc = trim(m[1]);
+
+		// Fallback from MediaTek dat file if iwinfo reports none/empty
+		const dat = readfile(iface.dat) ?? '';
+		if (!length(ssid)) {
+			if ((m = match(dat, /\nSSID1=([^\r\n]+)/))) ssid = trim(m[1]);
+		}
+		let radio_on = true;
+		if ((m = match(dat, /\nRadioOn=([01])/))) radio_on = (m[1] == '1');
+
+		const stations = [];
+		for (let line in split(assoc, '\n')) {
+			const sm = match(line, /^([0-9A-Fa-f:]{2}(:[0-9A-Fa-f:]{2}){5})[ \t]+/);
+			if (sm) {
+				const dbm = match(line, /(-?[0-9]+)[ \t]*dBm/);
+				push(stations, { mac: lc(sm[1]), signal: dbm ? int(dbm[1]) : null });
+			}
+		}
+
+		push(radios, {
+			dev: iface.dev,
+			band: iface.band,
+			enabled: radio_on,
+			ssid,
+			bssid,
+			channel,
+			freq,
+			htmode,
+			txpower,
+			bitrate,
+			encryption: enc,
+			clients: length(stations),
+			stations
+		});
+	}
+	return radios;
+}
+
+function load_blocked() {
+	const j = safe_json(readfile(BLOCKED_DB) ?? '');
+	if (type(j) == 'object') return j;
+	return {};
+}
+
+function save_blocked(map) {
+	writefile(BLOCKED_DB, sprintf('%J\n', map));
+	const macs = [];
+	for (let k in keys(map)) {
+		if (match(k, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) push(macs, k);
+	}
+	let nft_txt = '# Managed by Quantum 5G Dashboard\n';
+	if (length(macs) > 0) {
+		nft_txt += 'chain q5g_block {\n';
+		nft_txt += '\ttype filter hook forward priority -5; policy accept;\n';
+		nft_txt += `\tiifname "br-lan" ether saddr { ${join(', ', macs)} } drop\n`;
+		nft_txt += '}\n';
+	}
+	writefile(BLOCKED_NFT, nft_txt);
+	const rc = system(['/sbin/fw4', 'reload']);
+	return (rc == 0);
+}
+
+function read_ttl_conf() {
+	const j = safe_json(readfile(TTL_CONF) ?? '');
+	let enabled = false, ttl = 65, ipv6 = true, incoming = false;
+	if (type(j) == 'object') {
+		enabled = !!j.enabled;
+		if (j.ttl != null) {
+			ttl = int(j.ttl);
+			if (ttl < 1) ttl = 1;
+			if (ttl > 255) ttl = 255;
+		}
+		if (exists(j, 'ipv6')) ipv6 = !!j.ipv6;
+		if (exists(j, 'incoming')) incoming = !!j.incoming;
+	}
+	let packets_v4 = 0, packets_v6 = 0;
+	if (enabled) {
+		const raw = run_cmd('nft list chain inet fw4 q5g_ttl_postrouting 2>/dev/null');
+		for (let line in split(raw, '\n')) {
+			if (index(line, 'oifname "wwan0" ip ttl set') >= 0) {
+				const m = match(line, /packets[ \t]+([0-9]+)/);
+				if (m) packets_v4 = int(m[1]);
+			} else if (index(line, 'oifname "wwan0" ip6 hoplimit set') >= 0) {
+				const m = match(line, /packets[ \t]+([0-9]+)/);
+				if (m) packets_v6 = int(m[1]);
+			}
+		}
+	}
+	return { enabled, ttl, ipv6, incoming, iface: 'wwan0', packets_v4, packets_v6 };
+}
+
+function save_ttl_conf(enabled, ttl, ipv6, incoming) {
+	let v = int(ttl ?? 65);
+	if (v < 1) v = 1;
+	if (v > 255) v = 255;
+	const en = !!enabled;
+	const v6 = !!ipv6;
+	const inc = !!incoming;
+	writefile(TTL_CONF, sprintf('%J\n', { enabled: en, ttl: v, ipv6: v6, incoming: inc, iface: 'wwan0' }));
+
+	let nft_txt = '# Managed by Quantum 5G Dashboard\n';
+	if (en) {
+		nft_txt += 'chain q5g_ttl_postrouting {\n';
+		nft_txt += '\ttype filter hook postrouting priority mangle; policy accept;\n';
+		nft_txt += `\toifname "wwan0" ip ttl set ${v} counter\n`;
+		if (v6) nft_txt += `\toifname "wwan0" ip6 hoplimit set ${v} counter\n`;
+		if (inc) {
+			nft_txt += `\tiifname "wwan0" oifname "br-lan" ip ttl set ${v} counter\n`;
+			if (v6) nft_txt += `\tiifname "wwan0" oifname "br-lan" ip6 hoplimit set ${v} counter\n`;
+		}
+		nft_txt += '}\n';
+	}
+	writefile(TTL_NFT, nft_txt);
+	const rc = system(['/sbin/fw4', 'reload']);
+	return (rc == 0);
+}
+
+function read_wifi_config() {
+	const u = cursor();
+	u.load('wireless');
+	const defs = [
+		{ id: '2g', label: 'Wi-Fi 2.4 GHz', dev_sec: 'MT7981_1_1', iface_sec: 'default_MT7981_1_1', phy: 'ra0' },
+		{ id: '5g', label: 'Wi-Fi 5 GHz', dev_sec: 'MT7981_1_2', iface_sec: 'default_MT7981_1_2', phy: 'rax0' }
+	];
+	const radios = [];
+	for (let d in defs) {
+		const dev = u.get_all('wireless', d.dev_sec) ?? {};
+		const ifc = u.get_all('wireless', d.iface_sec) ?? {};
+		const enabled = (dev.disabled != '1' && ifc.disabled != '1');
+		push(radios, {
+			id: d.id,
+			label: d.label,
+			phy: d.phy,
+			enabled,
+			ssid: ifc.ssid ?? '',
+			encryption: ifc.encryption ?? 'none',
+			key: ifc.key ?? '',
+			hidden: (ifc.hidden == '1'),
+			channel: dev.channel ?? 'auto',
+			htmode: dev.htmode ?? (d.id == '2g' ? 'HE40' : 'HE160'),
+			txpower: parse_num(dev.txpower) ?? 100,
+			country: dev.country ?? 'VN'
+		});
+	}
+	return radios;
+}
+
+function read_clients(wifi_radios, ports) {
+	const blocked_map = load_blocked();
+
+	// Map currently UP physical LAN ports
+	const up_lan_ports = {};
+	for (let p in (ports ?? [])) {
+		if (p.up && match(p.name, /^lan[0-9]+$/)) up_lan_ports[p.name] = true;
+	}
+
+	// 1. Authoritative Wi-Fi stations (instant real-time association list)
+	const active = {};
+	for (let r in wifi_radios) {
+		for (let s in r.stations) {
+			active[s.mac] = {
+				mac: s.mac,
+				ip: '',
+				hostname: '',
+				conn_type: 'wifi',
+				conn_label: `Wi-Fi ${r.band}`,
+				port: r.dev,
+				signal: s.signal,
+				online: true,
+				state: 'ONLINE',
+				speed_in: 0,
+				speed_out: 0,
+				total_in: 0,
+				total_out: 0,
+				wifi: { band: r.band, dev: r.dev, signal: s.signal },
+				blocked: exists(blocked_map, s.mac)
+			};
+		}
+	}
+
+	// 2. Authoritative Wired LAN MACs from bridge FDB (exact physical port lan1/lan2/lan3)
+	const fdb = run_cmd('bridge fdb show br br-lan 2>/dev/null');
+	for (let line in split(fdb, '\n')) {
+		if (index(line, 'permanent') >= 0 || index(line, 'self') >= 0) continue;
+		const fm = match(line, /^([0-9a-fA-F:]{17})[ \t]+dev[ \t]+([^ \t]+)/);
+		if (!fm) continue;
+		const mac = lc(fm[1]);
+		const dev = fm[2];
+		// Skip multicast MACs (LSB of first octet is 1)
+		const first_byte = hex(substr(mac, 0, 2));
+		if ((first_byte & 1) == 1) continue;
+		// Wi-Fi ports are tracked instantaneously via iwinfo assoclist above
+		if (dev == 'ra0' || dev == 'rax0') continue;
+		// Wired LAN port must have physical link UP
+		if (match(dev, /^lan[0-9]+$/) && !up_lan_ports[dev]) continue;
+		if (!active[mac]) {
+			const pnum = replace(dev, /^lan/, '');
+			active[mac] = {
+				mac,
+				ip: '',
+				hostname: '',
+				conn_type: 'lan',
+				conn_label: match(dev, /^lan[0-9]+$/) ? `LAN ${pnum}` : 'LAN',
+				port: dev,
+				signal: null,
+				online: true,
+				state: 'ONLINE',
+				speed_in: 0,
+				speed_out: 0,
+				total_in: 0,
+				total_out: 0,
+				wifi: null,
+				blocked: exists(blocked_map, mac)
+			};
+		}
+	}
+
+	// 3. Enrich with ARP IPv4 & live reachability
+	const arp_state = {};
+	const neigh = run_cmd('ip -4 neigh show 2>/dev/null');
+	for (let line in split(neigh, '\n')) {
+		const m = match(line, /^([0-9.]+)[ \t]+.*lladdr[ \t]+([0-9A-Fa-f:]{17})[ \t]+.*[ \t](REACHABLE|STALE|DELAY|PROBE|PERMANENT|FAILED)/);
+		if (m) {
+			const ip = m[1], mac = lc(m[2]), st = m[3];
+			arp_state[mac] = { ip, state: st };
+			if (active[mac]) {
+				active[mac].ip = ip;
+				if (st == 'REACHABLE' || st == 'DELAY' || st == 'PROBE' || st == 'PERMANENT') {
+					active[mac].state = 'REACHABLE';
+				}
+			}
+		}
+	}
+
+	// 4. Enrich hostname & IP from DHCP leases (ONLY for active devices, never add offline ghosts!)
+	const lease_info = {};
+	const leases = readfile('/tmp/dhcp.leases') ?? '';
+	for (let line in split(leases, '\n')) {
+		const cols = split(trim(line), /[ \t]+/);
+		if (length(cols) >= 4) {
+			const mac = lc(cols[1]);
+			const ip = cols[2];
+			const host = (cols[3] == '*' ? '' : cols[3]);
+			lease_info[mac] = { ip, host };
+			if (active[mac]) {
+				if (!length(active[mac].ip)) active[mac].ip = ip;
+				if (length(host)) active[mac].hostname = host;
+			}
+		}
+	}
+
+	// 5. Enrich live speed & total bytes from wrtbwmon /tmp/usage.db
+	const usage = readfile('/tmp/usage.db') ?? '';
+	for (let line in split(usage, '\n')) {
+		if (!length(line) || substr(line, 0, 1) == '#') continue;
+		const cols = split(trim(line), ',');
+		if (length(cols) >= 8) {
+			const mac = lc(cols[0]);
+			if (active[mac]) {
+				active[mac].speed_in = int(cols[3]);
+				active[mac].speed_out = int(cols[4]);
+				active[mac].total_in = int(cols[5]);
+				active[mac].total_out = int(cols[6]);
+				if (!length(active[mac].ip) && cols[1] != 'NA') active[mac].ip = cols[1];
+			}
+		}
+	}
+
+	// 6. Include blocked devices even if currently offline so user can always unblock them
+	for (let mac in keys(blocked_map)) {
+		const b = blocked_map[mac];
+		if (!active[mac]) {
+			active[mac] = {
+				mac,
+				ip: lease_info[mac]?.ip ?? arp_state[mac]?.ip ?? '',
+				hostname: (length(b?.name ?? '') ? b.name : (lease_info[mac]?.host ?? '')),
+				conn_type: 'offline',
+				conn_label: 'Offline',
+				port: '',
+				signal: null,
+				online: false,
+				state: 'BLOCKED',
+				speed_in: 0,
+				speed_out: 0,
+				total_in: 0,
+				total_out: 0,
+				wifi: null,
+				blocked: true
+			};
+		} else {
+			active[mac].blocked = true;
+			if (!length(active[mac].hostname) && length(b?.name ?? '')) active[mac].hostname = b.name;
+		}
+	}
+
+	const list = [];
+	for (let k in keys(active)) push(list, active[k]);
+	return list;
+}
+
+function read_networks(uc, devs) {
+	const out = {};
+	for (let name in ['5G', 'lan', 'wan', 'wan6']) {
+		const st = uc ? uc.call(`network.interface.${name}`, 'status') : null;
+		if (!st) continue;
+		const l3 = st.l3_device ?? st.device ?? '';
+		const d = devs[l3] ?? {};
+		const ipv4 = [];
+		if (type(st['ipv4-address']) == 'array') {
+			for (let a in st['ipv4-address']) push(ipv4, `${a.address}/${a.mask}`);
+		}
+		const ipv6 = [];
+		if (type(st['ipv6-address']) == 'array') {
+			for (let a in st['ipv6-address']) push(ipv6, `${a.address}/${a.mask}`);
+		}
+		let gw = '';
+		if (type(st.route) == 'array') {
+			for (let r in st.route) {
+				if (r.target == '0.0.0.0' && r.mask == 0 && r.nexthop) gw = r.nexthop;
+			}
+		}
+		out[name] = {
+			up: !!st.up,
+			proto: st.proto ?? '',
+			uptime: st.uptime ?? 0,
+			device: l3,
+			ipv4,
+			ipv6,
+			gateway: gw,
+			dns: st['dns-server'] ?? [],
+			rx_bytes: d.rx_bytes ?? 0,
+			tx_bytes: d.tx_bytes ?? 0,
+			rx_packets: d.rx_packets ?? 0,
+			tx_packets: d.tx_packets ?? 0
+		};
+	}
+	return out;
+}
+
+const methods = {
+	status: {
+		call: function() {
+			const uc = connect();
+			const port = detect_at_port();
+			const devs = read_net_devs();
+			const gstatus_raw = at_query(port, 'AT!GSTATUS?');
+			const nrinfo_raw = at_query(port, 'AT!NRINFO?');
+			const lteinfo_raw = at_query(port, 'AT!LTEINFO?');
+			const csq_raw = at_query(port, 'AT+CSQ');
+
+			const gstatus = parse_gstatus(gstatus_raw);
+			const nrinfo = parse_nrinfo(nrinfo_raw);
+			const lteinfo = parse_lteinfo(lteinfo_raw);
+
+			let csq = null;
+			const csqm = match(csq_raw, /\+CSQ:[ \t]*([0-9]+),/);
+			if (csqm) {
+				const cv = int(csqm[1]);
+				if (cv >= 0 && cv <= 31) csq = cv;
+			}
+
+			// Merge primary LTE RSRP/RSSI from lteinfo serving cell, fallback to best Rx diversity antenna
+			let lte_rsrp = lteinfo.serving?.rsrp ?? null;
+			let lte_rssi = lteinfo.serving?.rssi ?? null;
+			if (lte_rsrp == null) {
+				for (let a in gstatus.pcc_rx) {
+					if (a.rsrp != null && (lte_rsrp == null || a.rsrp > lte_rsrp)) lte_rsrp = a.rsrp;
+				}
+			}
+			if (lte_rssi == null) {
+				for (let a in gstatus.pcc_rx) {
+					if (a.rssi != null && (lte_rssi == null || a.rssi > lte_rssi)) lte_rssi = a.rssi;
+				}
+			}
+
+			const wifi = read_wifi();
+			const ports = read_ports(devs);
+			const clients = read_clients(wifi, ports);
+			const networks = read_networks(uc, devs);
+			const system = read_system(uc);
+			if (uc) uc.disconnect();
+
+			const wd_conf = read_wd_conf();
+			const wd = safe_json(readfile('/tmp/q5g-watchdog.json') ?? '') ?? { running: false, status: 'stopped', fails: 0, recovers: 0, last_rtt: null, last_recover: 'Chưa có' };
+			wd.auto_reboot_card = wd_conf.auto_reboot_card;
+			wd.auto_reboot_modem = wd_conf.auto_reboot_modem;
+			wd.interval = wd_conf.interval;
+			const wd_last_file = trim(readfile('/etc/q5g-last-recover') ?? '');
+			if ((!wd.last_recover || wd.last_recover == 'Chưa có') && length(wd_last_file)) wd.last_recover = wd_last_file;
+			const wd_log = trim(run_cmd('tail -n 8 /tmp/q5g-watchdog.log 2>/dev/null'));
+			wd.log = wd_log;
+			wd.bbr = trim(readfile('/proc/sys/net/ipv4/tcp_congestion_control') ?? '');
+
+			return {
+				ts: time(),
+				at_port: port,
+				system,
+				rf: {
+					temperature: gstatus.temperature,
+					mode: gstatus.mode,
+					system_mode: gstatus.system_mode,
+					ps_state: gstatus.ps_state,
+					emm_state: gstatus.emm_state,
+					rrc_state: gstatus.rrc_state,
+					ims_reg: gstatus.ims_reg,
+					ims_srv: gstatus.ims_srv,
+					csq,
+					lte: {
+						band: gstatus.lte_band,
+						bw: gstatus.lte_bw,
+						rx_chan: gstatus.lte_rx_chan ?? lteinfo.serving?.earfcn ?? null,
+						tx_chan: gstatus.lte_tx_chan,
+						pci: lteinfo.serving?.pci ?? null,
+						tac_hex: gstatus.lte_tac_hex,
+						tac_dec: gstatus.lte_tac_dec,
+						cell_hex: gstatus.lte_cell_hex,
+						cell_dec: gstatus.lte_cell_dec,
+						enb_id: gstatus.lte_enb_id,
+						sector_id: gstatus.lte_sector_id,
+						rssi: lte_rssi,
+						rsrp: lte_rsrp,
+						rsrq: gstatus.lte_rsrq ?? lteinfo.serving?.rsrq ?? null,
+						sinr: gstatus.lte_sinr ?? lteinfo.serving?.snr ?? null,
+						tx_power: gstatus.lte_tx_power,
+						pcc_rx: gstatus.pcc_rx
+					},
+					nr5g: {
+						active: !!(gstatus.nr_band || nrinfo.band),
+						mode: nrinfo.mode ?? (gstatus.system_mode == 'ENDC' ? 'NSA' : null),
+						band: nrinfo.band ?? gstatus.nr_band,
+						dl_bw: nrinfo.dl_bw ?? gstatus.nr_bw,
+						ul_bw: nrinfo.ul_bw ?? gstatus.nr_bw,
+						rx_chan: nrinfo.rx_chan ?? gstatus.nr_rx_chan,
+						tx_chan: nrinfo.tx_chan ?? gstatus.nr_tx_chan,
+						dl_mimo: nrinfo.dl_mimo,
+						ul_mimo: nrinfo.ul_mimo,
+						tx_power: nrinfo.tx_power ?? gstatus.nr_tx_power,
+						rsrp: nrinfo.rsrp ?? gstatus.nr_rsrp,
+						rsrq: nrinfo.rsrq ?? gstatus.nr_rsrq,
+						sinr: nrinfo.sinr ?? gstatus.nr_sinr,
+						rx_rssi: nrinfo.rx_rssi
+					},
+					cells: lteinfo
+				},
+				networks,
+				ports,
+				wifi,
+				clients,
+				watchdog: wd,
+				ttl: read_ttl_conf()
+			};
+		}
+	},
+
+	modem_info: {
+		call: function() {
+			const idx = find_modem_index();
+			const m_json = safe_json(run_cmd(`mmcli -m ${idx} -J 2>/dev/null`));
+			const modem = m_json?.modem ?? {};
+			const generic = modem.generic ?? {};
+			const g3 = modem['3gpp'] ?? {};
+
+			// SIM
+			let sim_idx = '0';
+			const sim_path = generic.sim ?? '';
+			const sm = match(sim_path, /\/([0-9]+)$/);
+			if (sm) sim_idx = sm[1];
+			const s_json = safe_json(run_cmd(`mmcli -i ${sim_idx} -J 2>/dev/null`));
+			const sim = s_json?.sim?.properties ?? {};
+
+			// Active bearer
+			let bearer = null;
+			const bearers = generic.bearers ?? [];
+			if (type(bearers) == 'array' && length(bearers) > 0) {
+				const bm = match(bearers[length(bearers) - 1], /\/([0-9]+)$/);
+				if (bm) {
+					const b_json = safe_json(run_cmd(`mmcli -b ${bm[1]} -J 2>/dev/null`));
+					bearer = b_json?.bearer ?? null;
+				}
+			}
+
+			// Location
+			const loc_json = safe_json(run_cmd(`mmcli -m ${idx} --location-get -J 2>/dev/null`));
+			const loc = loc_json?.modem?.location?.['3gpp'] ?? {};
+
+			return {
+				index: idx,
+				at_port: detect_at_port(),
+				manufacturer: generic.manufacturer ?? '',
+				model: generic.model ?? '',
+				revision: generic.revision ?? '',
+				hw_revision: generic['hardware-revision'] ?? '',
+				state: generic.state ?? '',
+				power_state: generic['power-state'] ?? '',
+				access_tech: generic['access-technologies'] ?? [],
+				signal_quality: parse_num(generic['signal-quality']?.value) ?? 0,
+				own_numbers: generic['own-numbers'] ?? [],
+				current_modes: generic['current-modes'] ?? '',
+				supported_modes: generic['supported-modes'] ?? [],
+				current_bands: generic['current-bands'] ?? [],
+				supported_bands: generic['supported-bands'] ?? [],
+				imei: g3.imei ?? generic['equipment-identifier'] ?? '',
+				operator_name: g3['operator-name'] ?? sim['operator-name'] ?? '',
+				operator_code: g3['operator-code'] ?? sim['operator-code'] ?? '',
+				registration: g3['registration-state'] ?? '',
+				packet_service: g3['packet-service-state'] ?? '',
+				sim: {
+					active: sim.active ?? '',
+					iccid: sim.iccid ?? '',
+					imsi: sim.imsi ?? '',
+					operator_name: sim['operator-name'] ?? '',
+					operator_code: sim['operator-code'] ?? ''
+				},
+				location: loc,
+				bearer: bearer ? {
+					apn: bearer.properties?.apn ?? '',
+					ip_type: bearer.properties?.['ip-type'] ?? '',
+					interface: bearer.status?.interface ?? '',
+					connected: bearer.status?.connected ?? '',
+					ipv4: bearer['ipv4-config'] ?? {},
+					stats: bearer.stats ?? {}
+				} : null
+			};
+		}
+	},
+
+	public_ip: {
+		call: function() {
+			const out = run_cmd('curl -4 -sS --max-time 6 https://ipinfo.io/json 2>/dev/null');
+			const j = safe_json(out);
+			if (j && j.ip) {
+				return {
+					ok: true,
+					ip: j.ip,
+					org: j.org ?? '',
+					city: j.city ?? '',
+					region: j.region ?? '',
+					country: j.country ?? ''
+				};
+			}
+			const ip2 = trim(run_cmd('curl -4 -sS --max-time 5 https://api.ipify.org 2>/dev/null'));
+			if (match(ip2, /^[0-9.]+$/)) {
+				return { ok: true, ip: ip2, org: '', city: '', region: '', country: '' };
+			}
+			return { ok: false, error: 'Không thể kiểm tra IP công cộng' };
+		}
+	},
+
+	ping_test: {
+		args: { host: '1.1.1.1', count: 3 },
+		call: function(req) {
+			const host = trim(req.args?.host ?? '1.1.1.1');
+			let count = int(req.args?.count ?? 3);
+			if (count < 1) count = 1;
+			if (count > 5) count = 5;
+			if (!match(host, /^[A-Za-z0-9.\-:]{1,128}$/)) {
+				return { ok: false, error: 'Địa chỉ host không hợp lệ' };
+			}
+			const out = run_cmd(`ping -c ${count} -W 2 ${shellquote(host)} 2>&1`);
+			let loss = 100, min_ms = null, avg_ms = null, max_ms = null;
+			let m;
+			if ((m = match(out, /([0-9]+)% packet loss/))) loss = int(m[1]);
+			if ((m = match(out, /min\/avg\/max\s*=\s*([0-9.]+)\/([0-9.]+)\/([0-9.]+)/))) {
+				min_ms = parse_num(m[1]);
+				avg_ms = parse_num(m[2]);
+				max_ms = parse_num(m[3]);
+			}
+			return { ok: (avg_ms != null), host, loss, min_ms, avg_ms, max_ms, raw: out };
+		}
+	},
+
+	sms_list: {
+		call: function() {
+			const midx = find_modem_index();
+			const port = detect_at_port();
+			const messages = [];
+			const seen = {};
+			const sent_ts = safe_json(readfile('/tmp/q5g-sms-ts.json') ?? '') ?? {};
+
+			// 1. Primary: ModemManager MBIM SMS (auto-reassembles multipart & UTF-8 from MT/ME/SM)
+			const mm_list = safe_json(run_cmd(`mmcli -m ${midx} --messaging-list-sms -J 2>/dev/null`));
+			const mm_ok = (mm_list && type(mm_list['modem.messaging.sms']) == 'array');
+			const paths = mm_ok ? mm_list['modem.messaging.sms'] : [];
+			for (let p in paths) {
+				const pm = match(p, /\/SMS\/([0-9]+)$/);
+				if (!pm) continue;
+				const sid = pm[1];
+				const sj = safe_json(run_cmd(`mmcli -m ${midx} -s ${sid} -J 2>/dev/null`));
+				const sms = sj?.sms;
+				if (!sms) continue;
+				const cnt = sms.content ?? {};
+				const prop = sms.properties ?? {};
+				const sender = (cnt.number && cnt.number != '--') ? cnt.number : 'Unknown';
+				let text = (cnt.text && cnt.text != '--') ? cnt.text : '';
+				const st = prop.state ?? '';
+				const pdu = prop['pdu-type'] ?? '';
+				if (!length(text) && st == 'receiving') text = '(Đang nhận tin nhắn nhiều phần...)';
+				let ts = (prop.timestamp && prop.timestamp != '--') ? prop.timestamp : '';
+				ts = replace(replace(ts, /T/, ' '), /[+-][0-9:]+$/, '');
+				if (!length(ts) && sent_ts[`${midx}:${sid}`]) ts = sent_ts[`${midx}:${sid}`];
+				const dir = (pdu == 'submit' || st == 'sent' || st == 'sending') ? 'sent' : (st == 'receiving' ? 'receiving' : 'received');
+				push(messages, {
+					index: `mm:${sid}`,
+					id_num: int(sid),
+					sender,
+					content: text,
+					timestamp: ts,
+					direction: dir,
+					state: st,
+					source: 'ModemManager'
+				});
+			}
+
+			// Read storage capacity from AT status
+			let used = length(messages), total = 255, storage = 'MT';
+			const st_raw = run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} -s MT status 2>/dev/null`);
+			const sm = match(st_raw, /Storage type:[ \t]*([^, \t]+),[ \t]*used:[ \t]*([0-9]+),[ \t]*total:[ \t]*([0-9]+)/);
+			if (sm) { storage = sm[1]; total = int(sm[3]); }
+
+			// 2. Fallback to sms_tool AT storage ONLY when ModemManager is unavailable
+			if (!mm_ok) {
+				for (let sto in ['MT', 'SM']) {
+					const j = safe_json(run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} -s ${sto} -j recv 2>/dev/null`));
+					if (j && type(j.msg) == 'array') {
+						for (let m in j.msg) {
+							const sender = m.sender ?? 'Unknown';
+							const content = m.content ?? '';
+							const key = `${sender}|${content}`;
+							if (seen[key]) continue;
+							seen[key] = true;
+							push(messages, {
+								index: `at:${sto}:${m.index}`,
+								id_num: int(m.index ?? 0),
+								sender,
+								content,
+								timestamp: m.timestamp ?? '',
+								direction: 'received',
+								state: 'received',
+								source: sto
+							});
+						}
+					}
+				}
+			}
+
+			used = length(messages);
+			return { storage, used, total, messages };
+		}
+	},
+
+	sms_send: {
+		args: { phone: '', message: '' },
+		call: function(req) {
+			const phone = replace(trim(req.args?.phone ?? ''), /[ \t-]+/g, '');
+			const msg = trim(req.args?.message ?? '');
+			if (!match(phone, /^\+?[0-9*#]{3,24}$/)) {
+				return { ok: false, error: 'Số điện thoại không hợp lệ' };
+			}
+			if (!length(msg) || length(msg) > 480) {
+				return { ok: false, error: 'Nội dung tin nhắn phải từ 1–480 ký tự' };
+			}
+
+			// ModemManager MBIM SMS (supports UTF-8 Vietnamese & long multipart SMS, safe timeout < rpcd 30s)
+			const midx = find_modem_index();
+			const tmpf = '/tmp/q5g-sms-out.txt';
+			writefile(tmpf, msg);
+			const create_out = run_cmd(`mmcli -m ${midx} --messaging-create-sms=${shellquote('number=' + phone)} --messaging-create-sms-with-text=${shellquote(tmpf)} 2>&1`);
+			unlink(tmpf);
+
+			const cm = match(create_out, /\/SMS\/([0-9]+)/);
+			if (cm) {
+				const sid = cm[1];
+				const send_out = run_cmd(`mmcli --timeout=20 -m ${midx} -s ${sid} --send 2>&1`);
+				if (index(lc(send_out), 'successfully') >= 0) {
+					const sent_ts = safe_json(readfile('/tmp/q5g-sms-ts.json') ?? '') ?? {};
+					sent_ts[`${midx}:${sid}`] = trim(run_cmd('date "+%Y-%m-%d %H:%M:%S"'));
+					writefile('/tmp/q5g-sms-ts.json', sprintf('%J', sent_ts));
+					return { ok: true, id: `mm:${sid}`, output: 'Đã gửi SMS thành công qua ModemManager' };
+				}
+				// Delete unsent draft so inbox stays clean
+				run_cmd(`mmcli -m ${midx} --messaging-delete-sms=${sid} 2>/dev/null`);
+				return { ok: false, error: `Gửi SMS thất bại: ${trim(send_out) || 'Hết thời gian chờ nhà mạng'}` };
+			}
+
+			return { ok: false, error: trim(create_out) || 'Không tạo được tin nhắn SMS trên ModemManager' };
+		}
+	},
+
+	sms_delete: {
+		args: { index: '' },
+		call: function(req) {
+			const idx = trim('' + (req.args?.index ?? ''));
+			const midx = find_modem_index();
+			const port = detect_at_port();
+
+			if (idx == 'all') {
+				const mm_list = safe_json(run_cmd(`mmcli -m ${midx} --messaging-list-sms -J 2>/dev/null`));
+				for (let p in (mm_list?.['modem.messaging.sms'] ?? [])) {
+					const pm = match(p, /\/SMS\/([0-9]+)$/);
+					if (pm) run_cmd(`mmcli -m ${midx} --messaging-delete-sms=${pm[1]} 2>/dev/null`);
+				}
+				run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} -s MT delete all 2>/dev/null`);
+				run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} -s SM delete all 2>/dev/null`);
+				return { ok: true, output: 'Đã xóa toàn bộ SMS' };
+			}
+
+			let m;
+			if ((m = match(idx, /^mm:([0-9]{1,5})$/))) {
+				const out = run_cmd(`mmcli -m ${midx} --messaging-delete-sms=${m[1]} 2>&1`);
+				return { ok: (index(lc(out), 'successfully') >= 0), output: trim(out) };
+			}
+			if ((m = match(idx, /^at:(MT|ME|SM):([0-9]{1,4})$/))) {
+				const out = run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} -s ${m[1]} delete ${m[2]} 2>&1`);
+				return { ok: true, output: trim(out) };
+			}
+			if (match(idx, /^[0-9]{1,4}$/)) {
+				const out = run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} delete ${shellquote(idx)} 2>&1`);
+				return { ok: true, output: trim(out) };
+			}
+			return { ok: false, error: 'Chỉ số SMS không hợp lệ' };
+		}
+	},
+
+	ussd: {
+		args: { code: '*101#' },
+		call: function(req) {
+			const code = trim(req.args?.code ?? '');
+			if (!match(code, /^[0-9*#]{2,32}$/)) {
+				return { ok: false, error: 'Mã USSD không hợp lệ (ví dụ: *101#)' };
+			}
+			const midx = find_modem_index();
+			run_cmd(`mmcli -m ${midx} --3gpp-ussd-cancel 2>/dev/null`);
+			const mm_out = replace(run_cmd(`mmcli -m ${midx} --3gpp-ussd-initiate=${shellquote(code)} 2>&1`), /\r/g, '');
+			if (index(lc(mm_out), 'reply from network:') >= 0) {
+				const rm = match(mm_out, /reply from network:[ \t]*'(.*)'/);
+				const clean = rm ? trim(rm[1]) : trim(mm_out);
+				return { ok: true, code, output: clean };
+			}
+			// Fallback to locked sms_tool
+			const port = detect_at_port();
+			const out = replace(run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} ussd ${shellquote(code)} 2>&1`), /\r/g, '');
+			return { ok: length(trim(out)) > 0, code, output: trim(out) || trim(mm_out) };
+		}
+	},
+
+	at_exec: {
+		args: { cmd: 'ATI' },
+		call: function(req) {
+			const raw_cmd = trim(replace(req.args?.cmd ?? '', /[\r\n]/g, ''));
+			if (!length(raw_cmd) || length(raw_cmd) > 200 || !match(raw_cmd, /^[Aa][Tt]/)) {
+				return { ok: false, error: 'Lệnh phải bắt đầu bằng AT (tối đa 200 ký tự)' };
+			}
+			const port = detect_at_port();
+			const out = access('/usr/bin/sms_tool', 'x')
+				? run_cmd(`flock /tmp/q5g-at.lock sms_tool -d ${shellquote(port)} at ${shellquote(raw_cmd)} 2>&1`)
+				: run_cmd(`flock /tmp/q5g-at.lock sh -c 'printf "%s\\n" "$1" | atinout - "$2" - 2>&1' _ ${shellquote(raw_cmd)} ${shellquote(port)}`);
+			return { ok: true, cmd: raw_cmd, port, output: trim(replace(out, /\r/g, '')) };
+		}
+	},
+
+	set_mode: {
+		args: { mode: 'auto' },
+		call: function(req) {
+			const mode = trim(req.args?.mode ?? '');
+			const idx = find_modem_index();
+			const map_args = {
+				'auto': "--set-allowed-modes='3g|4g|5g' --set-preferred-mode='5g'",
+				'auto_4g': "--set-allowed-modes='3g|4g|5g' --set-preferred-mode='4g'",
+				'4g5g': "--set-allowed-modes='4g|5g' --set-preferred-mode='5g'",
+				'5g': "--set-allowed-modes='5g'",
+				'4g': "--set-allowed-modes='4g'",
+				'3g': "--set-allowed-modes='3g'"
+			};
+			if (!exists(map_args, mode)) {
+				return { ok: false, error: 'Chế độ mạng không hợp lệ' };
+			}
+			const out = run_cmd(`mmcli -m ${idx} ${map_args[mode]} 2>&1`);
+			const ok = (index(lc(out), 'successfully') >= 0);
+			return { ok, mode, output: trim(out) };
+		}
+	},
+
+	set_bands: {
+		args: { bands: '' },
+		call: function(req) {
+			const idx = find_modem_index();
+			const raw_bands = trim('' + (req.args?.bands ?? ''));
+			let band_str = '';
+			if (lc(raw_bands) == 'all') {
+				const m_json = safe_json(run_cmd(`mmcli -m ${idx} -J 2>/dev/null`));
+				const sup = m_json?.modem?.generic?.['supported-bands'] ?? [];
+				band_str = join('|', sup);
+			} else if (length(raw_bands) > 0) {
+				const clean = [];
+				for (let b in split(raw_bands, /[\s,|]+/)) {
+					const tb = trim(b);
+					if (match(tb, /^(utran|eutran|ngran)-[0-9]{1,3}$/)) {
+						push(clean, tb);
+					}
+				}
+				if (length(clean) > 0) {
+					band_str = join('|', clean);
+				}
+			}
+			if (!length(band_str)) {
+				return { ok: false, error: 'Danh sách băng tần trống hoặc không hợp lệ' };
+			}
+			const out = run_cmd(`mmcli -m ${idx} --set-current-bands=${shellquote(band_str)} 2>&1`);
+			const ok = (index(lc(out), 'successfully') >= 0);
+			return { ok, output: trim(out) };
+		}
+	},
+
+	action: {
+		args: { name: '' },
+		call: function(req) {
+			const name = trim(req.args?.name ?? '');
+			if (name == 'reconnect_5g') {
+				system(['/bin/sh', '-c', '(ifdown 5G; sleep 2; ifup 5G) </dev/null >/dev/null 2>&1 &']);
+				return { ok: true, message: 'Đang kết nối lại giao diện 5G (đổi IP WAN)...' };
+			}
+			if (name == 'reset_modem') {
+				const idx = find_modem_index();
+				system(['/bin/sh', '-c', `(sleep 1; mmcli -m ${idx} -r) </dev/null >/dev/null 2>&1 &`]);
+				return { ok: true, message: 'Đã gửi lệnh khởi động lại modem 5G EM9191...' };
+			}
+			if (name == 'reboot_router') {
+				system(['/bin/sh', '-c', '(sleep 2; reboot) </dev/null >/dev/null 2>&1 &']);
+				return { ok: true, message: 'Router đang khởi động lại...' };
+			}
+			return { ok: false, error: 'Lệnh không được hỗ trợ' };
+		}
+	},
+
+	wifi_get: {
+		call: function() {
+			return { radios: read_wifi_config() };
+		}
+	},
+
+	wifi_set: {
+		args: {
+			id: '',
+			enabled: true,
+			ssid: '',
+			encryption: 'psk2',
+			key: '',
+			hidden: false,
+			channel: 'auto',
+			htmode: '',
+			txpower: 100
+		},
+		call: function(req) {
+			const a = req.args ?? {};
+			const id = trim('' + (a.id ?? ''));
+			const map = {
+				'2g': { dev: 'MT7981_1_1', ifc: 'default_MT7981_1_1', bw: ['HE20', 'HE40'], ch: ['auto','1','2','3','4','5','6','7','8','9','10','11','12','13'] },
+				'5g': { dev: 'MT7981_1_2', ifc: 'default_MT7981_1_2', bw: ['HE20', 'HE40', 'HE80', 'HE160'], ch: ['auto','36','40','44','48','52','56','60','64','149','153','157','161','165'] }
+			};
+			if (!exists(map, id)) return { ok: false, error: 'Băng tần Wi-Fi không hợp lệ' };
+			const spec = map[id];
+
+			const enabled = !!a.enabled;
+			const ssid = trim('' + (a.ssid ?? ''));
+			const enc = trim('' + (a.encryption ?? 'none'));
+			const key = '' + (a.key ?? '');
+			const hidden = !!a.hidden;
+			const channel = trim('' + (a.channel ?? 'auto'));
+			const htmode = trim('' + (a.htmode ?? spec.bw[length(spec.bw) - 1]));
+			let txpower = int(a.txpower ?? 100);
+			if (txpower < 25) txpower = 25;
+			if (txpower > 100) txpower = 100;
+
+			if (!length(ssid) || length(ssid) > 32) {
+				return { ok: false, error: 'Tên Wi-Fi (SSID) phải từ 1–32 ký tự' };
+			}
+			const valid_enc = ['none', 'psk2', 'sae-mixed', 'sae'];
+			if (!(enc in valid_enc)) {
+				return { ok: false, error: 'Chế độ bảo mật không hợp lệ' };
+			}
+			if (enc != 'none' && (length(key) < 8 || length(key) > 63)) {
+				return { ok: false, error: 'Mật khẩu Wi-Fi phải từ 8–63 ký tự' };
+			}
+			if (!(channel in spec.ch)) {
+				return { ok: false, error: 'Kênh Wi-Fi không hợp lệ' };
+			}
+			if (!(htmode in spec.bw)) {
+				return { ok: false, error: 'Độ rộng kênh không hợp lệ' };
+			}
+
+			const u = cursor();
+			u.load('wireless');
+			u.set('wireless', spec.dev, 'disabled', enabled ? '0' : '1');
+			u.set('wireless', spec.dev, 'channel', channel);
+			u.set('wireless', spec.dev, 'htmode', htmode);
+			u.set('wireless', spec.dev, 'txpower', '' + txpower);
+
+			u.set('wireless', spec.ifc, 'disabled', enabled ? '0' : '1');
+			u.set('wireless', spec.ifc, 'ssid', ssid);
+			u.set('wireless', spec.ifc, 'encryption', enc);
+			u.set('wireless', spec.ifc, 'hidden', hidden ? '1' : '0');
+			if (enc == 'none') {
+				u.delete('wireless', spec.ifc, 'key');
+			} else {
+				u.set('wireless', spec.ifc, 'key', key);
+			}
+			u.commit('wireless');
+
+			system(['/bin/sh', '-c', '(sleep 1; wifi reload) </dev/null >/dev/null 2>&1 &']);
+			return { ok: true, message: `Đã lưu Wi-Fi ${id == '2g' ? '2.4 GHz' : '5 GHz'} và đang áp dụng (mất kết nối Wi-Fi ~5 giây)...` };
+		}
+	},
+
+	block_client: {
+		args: { mac: '', block: true, name: '' },
+		call: function(req) {
+			const mac = lc(trim('' + (req.args?.mac ?? '')));
+			const do_block = !!req.args?.block;
+			const name = trim('' + (req.args?.name ?? ''));
+			if (!match(mac, /^[0-9a-f]{2}(:[0-9a-f]{2}){5}$/)) {
+				return { ok: false, error: 'Địa chỉ MAC không hợp lệ (ví dụ: aa:bb:cc:dd:ee:ff)' };
+			}
+			const map = load_blocked();
+			if (do_block) {
+				map[mac] = { name, ts: time() };
+			} else {
+				delete map[mac];
+			}
+			const ok = save_blocked(map);
+			return {
+				ok,
+				mac,
+				blocked: do_block,
+				count: length(keys(map)),
+				message: ok
+					? (do_block ? `Đã chặn truy cập Internet của ${name || mac}` : `Đã bỏ chặn ${name || mac}`)
+					: 'Lỗi khi tải lại tường lửa fw4'
+			};
+		}
+	},
+
+	watchdog_set: {
+		args: { enabled: true, auto_reboot_card: true, auto_reboot_modem: true, interval: 30 },
+		call: function(req) {
+			const cur = read_wd_conf();
+			const a = req.args ?? {};
+			const card = exists(a, 'auto_reboot_card') ? !!a.auto_reboot_card : cur.auto_reboot_card;
+			const modem = exists(a, 'auto_reboot_modem') ? !!a.auto_reboot_modem : cur.auto_reboot_modem;
+			let interval = exists(a, 'interval') ? int(a.interval) : cur.interval;
+			if (interval < 5) interval = 5;
+			if (interval > 300) interval = 300;
+			const iv_changed = (interval != cur.interval);
+			write_wd_conf(card, modem, interval);
+
+			let en = true;
+			if (exists(a, 'enabled')) {
+				en = !!a.enabled;
+				if (en) {
+					system(['/etc/init.d/q5g-watchdog', 'enable']);
+					system(['/etc/init.d/q5g-watchdog', iv_changed ? 'restart' : 'start']);
+				} else {
+					system(['/etc/init.d/q5g-watchdog', 'stop']);
+					system(['/etc/init.d/q5g-watchdog', 'disable']);
+				}
+			} else if (iv_changed) {
+				system(['/etc/init.d/q5g-watchdog', 'restart']);
+			}
+			return {
+				ok: true,
+				enabled: en,
+				auto_reboot_card: card,
+				auto_reboot_modem: modem,
+				interval,
+				message: `Đã lưu Watchdog 5G (chu kỳ ping ${interval}s)`
+			};
+		}
+	},
+
+	ttl_set: {
+		args: { enabled: false, ttl: 65, ipv6: true, incoming: false },
+		call: function(req) {
+			const cur = read_ttl_conf();
+			const a = req.args ?? {};
+			const enabled = exists(a, 'enabled') ? !!a.enabled : cur.enabled;
+			const ipv6 = exists(a, 'ipv6') ? !!a.ipv6 : cur.ipv6;
+			const incoming = exists(a, 'incoming') ? !!a.incoming : cur.incoming;
+			let ttl = exists(a, 'ttl') ? int(a.ttl) : cur.ttl;
+			if (ttl < 1 || ttl > 255) {
+				return { ok: false, error: 'Giá trị TTL phải nằm trong khoảng 1–255' };
+			}
+			const ok = save_ttl_conf(enabled, ttl, ipv6, incoming);
+			const now = read_ttl_conf();
+			return {
+				ok,
+				enabled: now.enabled,
+				ttl: now.ttl,
+				ipv6: now.ipv6,
+				incoming: now.incoming,
+				iface: now.iface,
+				packets_v4: now.packets_v4,
+				packets_v6: now.packets_v6,
+				message: ok
+					? (enabled
+						? `Đã cố định TTL = ${ttl}${ipv6 ? ' (IPv4 + IPv6)' : ' (chỉ IPv4)'}${incoming ? ' · 2 chiều' : ' · chiều đi wwan0'}`
+						: 'Đã tắt cố định TTL (dùng mặc định hệ thống)')
+					: 'Lỗi khi áp dụng quy tắc TTL vào tường lửa fw4'
+			};
+		}
+	}
+};
+
+return { 'luci.modem5g': methods };

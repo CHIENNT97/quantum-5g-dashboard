@@ -1,0 +1,13 @@
+{
+	"admin/status/modem5g": {
+		"title": "5G Dashboard",
+		"order": 0,
+		"action": {
+			"type": "view",
+			"path": "modem5g/dashboard"
+		},
+		"depends": {
+			"acl": [ "luci-app-modem5g" ]
+		}
+	}
+}

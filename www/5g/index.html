@@ -1,0 +1,662 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+	<meta charset="UTF-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1.0">
+	<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate">
+	<title>Quantum 5G CPE v3 — Dashboard</title>
+	<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Cdefs%3E%3ClinearGradient id='g' x1='0' y1='0' x2='1' y2='1'%3E%3Cstop offset='0' stop-color='%2306b6d4'/%3E%3Cstop offset='1' stop-color='%238b5cf6'/%3E%3C/linearGradient%3E%3C/defs%3E%3Crect width='32' height='32' rx='8' fill='%230b1120'/%3E%3Cpath d='M7 22h3v4H7zm5-4h3v8h-3zm5-5h3v13h-3zm5-6h3v19h-3z' fill='url(%23g)'/%3E%3C/svg%3E">
+	<link rel="stylesheet" href="style.css?v=1.0">
+</head>
+<body>
+	<!-- Auth Login Overlay -->
+	<div id="auth-overlay" class="auth-overlay hidden">
+		<div class="auth-card">
+			<div class="auth-logo">
+				<svg viewBox="0 0 32 32" width="40" height="40" aria-hidden="true">
+					<defs>
+						<linearGradient id="logoGrad" x1="0" y1="0" x2="1" y2="1">
+							<stop offset="0%" stop-color="#22d3ee"/>
+							<stop offset="100%" stop-color="#8b5cf6"/>
+						</linearGradient>
+					</defs>
+					<rect width="32" height="32" rx="9" fill="url(#logoGrad)" opacity="0.16"/>
+					<path d="M6 22h3.5v4H6zm5.5-4.5H15V26h-3.5zm5.5-5H20.5V26H17zm5.5-5.5H26V26h-3.5z" fill="url(#logoGrad)"/>
+				</svg>
+				<div>
+					<h1>Quantum 5G CPE v3</h1>
+					<p data-i18n="login_sub">Đăng nhập quản trị ImmortalWrt (192.168.6.1)</p>
+				</div>
+			</div>
+			<form id="login-form" class="auth-form">
+				<div class="field">
+					<label for="login-user" data-i18n="username">Tài khoản</label>
+					<input id="login-user" type="text" value="root" autocomplete="username" required>
+				</div>
+				<div class="field">
+					<label for="login-pass" data-i18n="password">Mật khẩu</label>
+					<input id="login-pass" type="password" placeholder="••••••••" autocomplete="current-password">
+				</div>
+				<div id="login-error" class="auth-error hidden"></div>
+				<button type="submit" id="login-btn" class="btn btn-primary btn-block" data-i18n="sign_in">Đăng nhập</button>
+			</form>
+		</div>
+	</div>
+
+	<!-- Confirmation Modal -->
+	<div id="confirm-modal" class="modal-backdrop hidden">
+		<div class="modal-box">
+			<h3 id="confirm-title">Xác nhận</h3>
+			<p id="confirm-msg"></p>
+			<div class="modal-actions">
+				<button id="confirm-cancel" class="btn btn-ghost" data-i18n="cancel">Hủy</button>
+				<button id="confirm-ok" class="btn btn-danger" data-i18n="confirm">Xác nhận</button>
+			</div>
+		</div>
+	</div>
+
+	<!-- Toast Container -->
+	<div id="toast-container" class="toast-container"></div>
+
+	<!-- Main Shell -->
+	<div id="app-shell" class="app-shell">
+		<header class="topbar">
+			<div class="topbar-left">
+				<div class="brand">
+					<div class="brand-icon">
+						<svg viewBox="0 0 28 28" width="24" height="24" aria-hidden="true">
+							<defs>
+								<linearGradient id="bg1" x1="0" y1="0" x2="1" y2="1">
+									<stop offset="0%" stop-color="#22d3ee"/>
+									<stop offset="100%" stop-color="#8b5cf6"/>
+								</linearGradient>
+							</defs>
+							<path d="M3 19h3.5v6H3zm5.5-4.5H12V25H8.5zm5.5-5H17.5V25H14zm5.5-5.5H23V25h-3.5z" fill="url(#bg1)"/>
+						</svg>
+					</div>
+					<div class="brand-text">
+						<div class="brand-title" id="hdr-model">Quantum 5G CPE v3</div>
+						<div class="brand-sub" id="hdr-sub">EM9191 · ImmortalWrt 24.10</div>
+					</div>
+				</div>
+				<nav class="nav-tabs" id="nav-tabs" role="tablist">
+					<button class="nav-tab active" data-tab="overview">
+						<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/></svg>
+						<span data-i18n="tab_overview">Tổng quan</span>
+					</button>
+					<button class="nav-tab" data-tab="rf">
+						<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M5 12.55a11 11 0 0 1 14.08 0"/><path d="M1.42 9a16 16 0 0 1 21.16 0"/><path d="M8.53 16.11a6 6 0 0 1 6.95 0"/><circle cx="12" cy="20" r="1"/></svg>
+						<span data-i18n="tab_rf">Tín hiệu &amp; Băng tần</span>
+					</button>
+					<button class="nav-tab" data-tab="clients">
+						<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><rect x="2" y="3" width="20" height="14" rx="2"/><path d="M8 21h8M12 17v4"/></svg>
+						<span data-i18n="tab_clients">Thiết bị</span>
+						<span class="tab-badge" id="nav-client-count">0</span>
+					</button>
+					<button class="nav-tab" data-tab="sms">
+						<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+						<span data-i18n="tab_sms">SMS &amp; USSD</span>
+					</button>
+					<button class="nav-tab" data-tab="tools">
+						<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+						<span data-i18n="tab_tools">Công cụ &amp; AT</span>
+					</button>
+				</nav>
+			</div>
+
+			<div class="topbar-right">
+				<div class="live-pill" id="live-pill" title="Trạng thái cập nhật">
+					<span class="pulse-dot" id="live-dot"></span>
+					<select id="poll-rate" class="poll-select" aria-label="Tần suất cập nhật">
+						<option value="2000" selected>2s</option>
+						<option value="5000">5s</option>
+						<option value="10000">10s</option>
+						<option value="0" data-i18n="paused">Tạm dừng</option>
+					</select>
+				</div>
+				<button id="btn-refresh" class="icon-btn" title="Làm mới ngay">
+					<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><polyline points="23 4 23 10 17 10"/><path d="M20.49 15a9 9 0 1 1-2.12-9.36L23 10"/></svg>
+				</button>
+				<button id="btn-lang" class="icon-btn text-btn" title="Ngôn ngữ / Language">VI</button>
+				<button id="btn-theme" class="icon-btn" title="Đổi giao diện Sáng / Tối">
+					<svg id="icon-sun" class="hidden" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="5"/><line x1="12" y1="1" x2="12" y2="3"/><line x1="12" y1="21" x2="12" y2="23"/><line x1="4.22" y1="4.22" x2="5.64" y2="5.64"/><line x1="18.36" y1="18.36" x2="19.78" y2="19.78"/><line x1="1" y1="12" x2="3" y2="12"/><line x1="21" y1="12" x2="23" y2="12"/><line x1="4.22" y1="19.78" x2="5.64" y2="18.36"/><line x1="18.36" y1="5.64" x2="19.78" y2="4.22"/></svg>
+					<svg id="icon-moon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+				</button>
+				<a id="btn-luci" href="/cgi-bin/luci/" class="btn btn-sm btn-ghost standalone-only">LuCI</a>
+				<button id="btn-logout" class="icon-btn standalone-only" title="Đăng xuất">
+					<svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" y1="12" x2="9" y2="12"/></svg>
+				</button>
+			</div>
+		</header>
+
+		<main class="main-content">
+			<!-- ==================== TAB 1: OVERVIEW ==================== -->
+			<section id="tab-overview" class="tab-panel active">
+				<!-- Hero Cellular Banner -->
+				<div class="hero-card">
+					<div class="hero-left">
+						<div class="hero-badges">
+							<span class="tech-badge tech-5g" id="hero-tech">5G NSA · EN-DC</span>
+							<span class="status-pill online" id="hero-conn-state">Đã kết nối</span>
+							<span class="spectrum-pill" id="hero-spectrum">— MHz</span>
+						</div>
+						<div class="hero-carrier-row">
+							<h2 id="hero-operator">—</h2>
+							<span class="muted mono" id="hero-plmn">PLMN —</span>
+						</div>
+						<div class="hero-meta">
+							<div class="meta-item"><span class="meta-label">IPv4 WAN</span><span class="meta-val mono" id="hero-wan-ip">—</span></div>
+							<div class="meta-item"><span class="meta-label">Gateway</span><span class="meta-val mono" id="hero-gw">—</span></div>
+							<div class="meta-item"><span class="meta-label">DNS</span><span class="meta-val mono" id="hero-dns">—</span></div>
+							<div class="meta-item"><span class="meta-label" data-i18n="conn_uptime">Thời gian kết nối</span><span class="meta-val mono" id="hero-wan-uptime">—</span></div>
+							<div class="meta-item"><span class="meta-label">Public IP</span><span class="meta-val mono" id="hero-pub-ip">—</span></div>
+						</div>
+					</div>
+					<div class="hero-actions">
+						<button id="btn-check-pubip" class="btn btn-sm btn-soft">
+							<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/></svg>
+							<span data-i18n="check_pub_ip">Xem IP Public</span>
+						</button>
+						<button id="btn-quick-ping" class="btn btn-sm btn-soft">
+							<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+							<span id="quick-ping-label">Ping 1.1.1.1</span>
+						</button>
+						<button id="btn-quick-reconnect" class="btn btn-sm btn-accent">
+							<svg viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2"><polyline points="1 4 1 10 7 10"/><polyline points="23 20 23 14 17 14"/><path d="M20.49 9A9 9 0 0 0 5.64 5.64L1 10m22 4l-4.64 4.36A9 9 0 0 1 3.51 15"/></svg>
+							<span data-i18n="reconnect_5g">Đổi IP / Kết nối lại</span>
+						</button>
+					</div>
+				</div>
+
+				<!-- Dual RF Cards: LTE + 5G NR -->
+				<div class="grid-2">
+					<!-- LTE Card -->
+					<div class="card rf-card" id="card-lte">
+						<div class="card-head">
+							<div class="card-title-group">
+								<span class="band-chip chip-lte" id="lte-band-chip">LTE —</span>
+								<div>
+									<h3>4G LTE Primary (PCC)</h3>
+									<div class="card-sub mono" id="lte-cell-summary">PCI — · EARFCN —</div>
+								</div>
+							</div>
+							<div class="quality-badge" id="lte-quality">—</div>
+						</div>
+						<div class="rf-metrics-grid">
+							<div class="metric-tile">
+								<div class="metric-top"><span>RSRP</span><strong class="mono" id="lte-rsrp">—</strong></div>
+								<div class="bar-track"><div class="bar-fill" id="lte-rsrp-bar"></div></div>
+								<div class="metric-scale">-140 ... -60 dBm</div>
+							</div>
+							<div class="metric-tile">
+								<div class="metric-top"><span>RSRQ</span><strong class="mono" id="lte-rsrq">—</strong></div>
+								<div class="bar-track"><div class="bar-fill" id="lte-rsrq-bar"></div></div>
+								<div class="metric-scale">-20 ... -3 dB</div>
+							</div>
+							<div class="metric-tile">
+								<div class="metric-top"><span>SINR</span><strong class="mono" id="lte-sinr">—</strong></div>
+								<div class="bar-track"><div class="bar-fill" id="lte-sinr-bar"></div></div>
+								<div class="metric-scale">-5 ... +30 dB</div>
+							</div>
+							<div class="metric-tile">
+								<div class="metric-top"><span>RSSI / Tx</span><strong class="mono" id="lte-rssi-tx">—</strong></div>
+								<div class="bar-track"><div class="bar-fill" id="lte-rssi-bar"></div></div>
+								<div class="metric-scale">Rx RSSI / Tx dBm</div>
+							</div>
+						</div>
+						<div class="kv-strip">
+							<div><span>Cell ID</span><strong class="mono" id="lte-cid">—</strong></div>
+							<div><span>eNB / Sector</span><strong class="mono" id="lte-enb">—</strong></div>
+							<div><span>TAC</span><strong class="mono" id="lte-tac">—</strong></div>
+							<div><span>RRC</span><strong class="mono" id="lte-rrc">—</strong></div>
+						</div>
+						<div class="mimo-block">
+							<div class="mimo-label">LTE PCC 4×4 Rx Diversity (RSRP / RSSI)</div>
+							<div class="mimo-grid" id="lte-mimo-bars"></div>
+						</div>
+					</div>
+
+					<!-- 5G NR Card -->
+					<div class="card rf-card" id="card-nr">
+						<div class="card-head">
+							<div class="card-title-group">
+								<span class="band-chip chip-5g" id="nr-band-chip">5G NR —</span>
+								<div>
+									<h3>5G NR <span id="nr-mode-label">(NSA)</span></h3>
+									<div class="card-sub mono" id="nr-cell-summary">ARFCN — · MIMO —</div>
+								</div>
+							</div>
+							<div class="quality-badge" id="nr-quality">—</div>
+						</div>
+						<div id="nr-active-body">
+							<div class="rf-metrics-grid">
+								<div class="metric-tile">
+									<div class="metric-top"><span>NR RSRP</span><strong class="mono" id="nr-rsrp">—</strong></div>
+									<div class="bar-track"><div class="bar-fill" id="nr-rsrp-bar"></div></div>
+									<div class="metric-scale">-140 ... -60 dBm</div>
+								</div>
+								<div class="metric-tile">
+									<div class="metric-top"><span>NR RSRQ</span><strong class="mono" id="nr-rsrq">—</strong></div>
+									<div class="bar-track"><div class="bar-fill" id="nr-rsrq-bar"></div></div>
+									<div class="metric-scale">-20 ... -3 dB</div>
+								</div>
+								<div class="metric-tile">
+									<div class="metric-top"><span>NR SINR</span><strong class="mono" id="nr-sinr">—</strong></div>
+									<div class="bar-track"><div class="bar-fill" id="nr-sinr-bar"></div></div>
+									<div class="metric-scale">-5 ... +30 dB</div>
+								</div>
+								<div class="metric-tile">
+									<div class="metric-top"><span>Tx Power</span><strong class="mono" id="nr-tx">—</strong></div>
+									<div class="bar-track"><div class="bar-fill" id="nr-tx-bar"></div></div>
+									<div class="metric-scale">NR5G Uplink dBm</div>
+								</div>
+							</div>
+							<div class="kv-strip">
+								<div><span>DL / UL BW</span><strong class="mono" id="nr-bw">—</strong></div>
+								<div><span>DL / UL MIMO</span><strong class="mono" id="nr-mimo">—</strong></div>
+								<div><span>Rx / Tx ARFCN</span><strong class="mono" id="nr-arfcn">—</strong></div>
+								<div><span>IMS</span><strong class="mono" id="nr-ims">—</strong></div>
+							</div>
+							<div class="mimo-block">
+								<div class="mimo-label">5G NR Sub-6 4×Rx Antenna RSSI (dBm)</div>
+								<div class="mimo-grid" id="nr-mimo-bars"></div>
+							</div>
+						</div>
+						<div id="nr-idle-body" class="empty-box hidden">
+							<div class="empty-title" data-i18n="nr_standby">5G NR chưa kích hoạt</div>
+							<p data-i18n="nr_standby_desc">Modem đang hoạt động trên 4G LTE hoặc đang ở chế độ chờ 5G NSA. Sóng 5G NR sẽ tự kết nối khi phát sinh lưu lượng hoặc nằm trong vùng phủ sóng 5G.</p>
+						</div>
+					</div>
+				</div>
+
+				<!-- Live Charts: Throughput & Signal History -->
+				<div class="grid-2">
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h3 data-i18n="live_traffic">Lưu lượng 5G thời gian thực</h3>
+								<div class="card-sub mono" id="traffic-iface">wwan0 · Tổng phiên: ↓ — / ↑ —</div>
+							</div>
+							<div class="speed-readouts">
+								<div class="speed-pill down"><span>↓</span><strong class="mono" id="speed-dl">0.0 Mbps</strong></div>
+								<div class="speed-pill up"><span>↑</span><strong class="mono" id="speed-ul">0.0 Mbps</strong></div>
+							</div>
+						</div>
+						<div class="chart-wrap">
+							<svg id="chart-traffic" class="svg-chart" viewBox="0 0 600 160" preserveAspectRatio="none"></svg>
+							<div class="chart-legend">
+								<span><i class="dot dot-cyan"></i><span data-i18n="download">Tải xuống</span> (<span class="mono" id="peak-dl">Peak 0 Mbps</span>)</span>
+								<span><i class="dot dot-violet"></i><span data-i18n="upload">Tải lên</span> (<span class="mono" id="peak-ul">Peak 0 Mbps</span>)</span>
+							</div>
+						</div>
+					</div>
+
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h3 data-i18n="rf_history">Biểu đồ cường độ sóng (RSRP)</h3>
+								<div class="card-sub" data-i18n="rf_history_sub">Theo dõi độ ổn định 4G LTE &amp; 5G NR (60 mẫu gần nhất)</div>
+							</div>
+							<div class="legend-inline mono">
+								<span class="txt-cyan">LTE <b id="hist-lte-val">—</b></span>
+								<span class="txt-violet">5G <b id="hist-nr-val">—</b></span>
+							</div>
+						</div>
+						<div class="chart-wrap">
+							<svg id="chart-rf" class="svg-chart" viewBox="0 0 600 160" preserveAspectRatio="none"></svg>
+							<div class="chart-legend">
+								<span><i class="dot dot-cyan"></i>LTE RSRP (dBm)</span>
+								<span><i class="dot dot-violet"></i>5G NR RSRP (dBm)</span>
+								<span class="muted mono">-130 → -65 dBm</span>
+							</div>
+						</div>
+					</div>
+				</div>
+
+				<!-- Bottom 3-Column Row: System/Thermal, Ports, Wi-Fi -->
+				<div class="grid-3">
+					<!-- System & Thermal -->
+					<div class="card">
+						<div class="card-head">
+							<h3 data-i18n="sys_health">Hệ thống &amp; Nhiệt độ</h3>
+							<span class="muted mono" id="sys-uptime">Up —</span>
+						</div>
+						<div class="thermal-row">
+							<div class="thermal-box">
+								<span class="thermal-label">CPU MT7981</span>
+								<strong class="thermal-val mono" id="temp-cpu">—°C</strong>
+								<div class="bar-track"><div class="bar-fill" id="temp-cpu-bar"></div></div>
+							</div>
+							<div class="thermal-box">
+								<span class="thermal-label">Modem EM9191</span>
+								<strong class="thermal-val mono" id="temp-modem">—°C</strong>
+								<div class="bar-track"><div class="bar-fill" id="temp-modem-bar"></div></div>
+							</div>
+						</div>
+						<div class="res-list">
+							<div class="res-item">
+								<div class="res-top"><span>CPU</span><span class="mono" id="sys-cpu">—%</span></div>
+								<div class="bar-track"><div class="bar-fill bar-cyan" id="sys-cpu-bar"></div></div>
+							</div>
+							<div class="res-item">
+								<div class="res-top"><span>RAM</span><span class="mono" id="sys-ram">—</span></div>
+								<div class="bar-track"><div class="bar-fill bar-violet" id="sys-ram-bar"></div></div>
+							</div>
+							<div class="res-item">
+								<div class="res-top"><span data-i18n="storage">Bộ nhớ Overlay</span><span class="mono" id="sys-storage">—</span></div>
+								<div class="bar-track"><div class="bar-fill bar-emerald" id="sys-storage-bar"></div></div>
+							</div>
+							<div class="res-item">
+								<div class="res-top"><span>Conntrack</span><span class="mono" id="sys-ct">—</span></div>
+								<div class="bar-track"><div class="bar-fill bar-amber" id="sys-ct-bar"></div></div>
+							</div>
+						</div>
+						<div class="sys-foot mono">Load: <span id="sys-load">—</span></div>
+					</div>
+
+					<!-- Ethernet Ports -->
+					<div class="card">
+						<div class="card-head">
+							<h3 data-i18n="eth_ports">Cổng Ethernet</h3>
+							<span class="muted mono" id="lan-ip-pill">LAN 192.168.6.1</span>
+						</div>
+						<div class="ports-grid" id="ports-grid"></div>
+					</div>
+
+					<!-- Wi-Fi 6 Dual-Band -->
+					<div class="card">
+						<div class="card-head">
+							<h3>Wi-Fi 6 (MT7981)</h3>
+							<span class="muted mono" id="wifi-total-clients">0 thiết bị</span>
+						</div>
+						<div class="wifi-stack" id="wifi-stack"></div>
+					</div>
+				</div>
+			</section>
+
+			<!-- ==================== TAB 2: RF & BAND LOCK ==================== -->
+			<section id="tab-rf" class="tab-panel">
+				<!-- Antenna Alignment HUD -->
+				<div class="card">
+					<div class="card-head">
+						<div>
+							<h3 data-i18n="align_title">Hỗ trợ căn chỉnh ăng-ten 5G / 4G</h3>
+							<div class="card-sub" data-i18n="align_sub">Xoay vị trí đặt CPE và theo dõi chỉ số Cao nhất (Peak) để tìm hướng thu sóng tốt nhất</div>
+						</div>
+						<button id="btn-reset-peak" class="btn btn-sm btn-soft" data-i18n="reset_peak">Đặt lại Peak</button>
+					</div>
+					<div class="align-grid">
+						<div class="align-box">
+							<span class="align-lbl">LTE RSRP</span>
+							<strong class="align-big mono" id="al-lte-rsrp">—</strong>
+							<div class="align-peak mono">Peak: <b id="al-lte-rsrp-pk">—</b></div>
+						</div>
+						<div class="align-box">
+							<span class="align-lbl">LTE SINR</span>
+							<strong class="align-big mono" id="al-lte-sinr">—</strong>
+							<div class="align-peak mono">Peak: <b id="al-lte-sinr-pk">—</b></div>
+						</div>
+						<div class="align-box accent-5g">
+							<span class="align-lbl">5G NR RSRP</span>
+							<strong class="align-big mono" id="al-nr-rsrp">—</strong>
+							<div class="align-peak mono">Peak: <b id="al-nr-rsrp-pk">—</b></div>
+						</div>
+						<div class="align-box accent-5g">
+							<span class="align-lbl">5G NR SINR</span>
+							<strong class="align-big mono" id="al-nr-sinr">—</strong>
+							<div class="align-peak mono">Peak: <b id="al-nr-sinr-pk">—</b></div>
+						</div>
+					</div>
+				</div>
+
+				<!-- RAT Mode & Band Lock -->
+				<div class="grid-2">
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h3 data-i18n="rat_title">Chế độ mạng (RAT Mode)</h3>
+								<div class="card-sub mono" id="rat-current">Hiện tại: —</div>
+							</div>
+						</div>
+						<div class="rat-grid" id="rat-grid">
+							<button class="rat-btn" data-mode="auto"><strong>Auto (3G/4G/5G)</strong><span>Ưu tiên 5G</span></button>
+							<button class="rat-btn" data-mode="4g5g"><strong>4G + 5G</strong><span>Chỉ LTE &amp; 5G NR</span></button>
+							<button class="rat-btn" data-mode="5g"><strong>5G Only</strong><span>Chỉ 5G SA</span></button>
+							<button class="rat-btn" data-mode="4g"><strong>4G LTE Only</strong><span>Khóa 4G</span></button>
+							<button class="rat-btn" data-mode="3g"><strong>3G WCDMA</strong><span>Chỉ 3G</span></button>
+						</div>
+					</div>
+
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h3 data-i18n="band_title">Khóa băng tần (Band Lock)</h3>
+								<div class="card-sub" data-i18n="band_sub">Chọn các băng tần LTE &amp; 5G NR muốn khóa (đánh dấu ★ là băng tần phổ biến tại Việt Nam)</div>
+							</div>
+						</div>
+						<div class="band-section">
+							<div class="band-sec-lbl">5G NR (Sub-6)</div>
+							<div class="band-pills" id="bands-5g"></div>
+						</div>
+						<div class="band-section">
+							<div class="band-sec-lbl">4G LTE (E-UTRAN)</div>
+							<div class="band-pills" id="bands-4g"></div>
+						</div>
+						<div class="band-actions">
+							<button id="btn-apply-bands" class="btn btn-primary" data-i18n="apply_bands">Áp dụng khóa băng tần</button>
+							<button id="btn-reset-bands" class="btn btn-ghost" data-i18n="reset_bands">Mở khóa tất cả</button>
+						</div>
+					</div>
+				</div>
+
+				<!-- Neighbor & CA Cells Table -->
+				<div class="card">
+					<div class="card-head">
+						<div>
+							<h3 data-i18n="cells_title">Trạm phát phục vụ, CA SCell &amp; Cell lân cận</h3>
+							<div class="card-sub">Dữ liệu thời gian thực từ AT!LTEINFO?</div>
+						</div>
+					</div>
+					<div class="table-wrap">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th>Loại</th>
+									<th>Band / EARFCN</th>
+									<th>PCI</th>
+									<th>RSRP (dBm)</th>
+									<th>RSRQ (dB)</th>
+									<th>RSSI (dBm)</th>
+									<th>SINR (dB)</th>
+								</tr>
+							</thead>
+							<tbody id="cells-tbody">
+								<tr><td colspan="7" class="muted center">Đang tải...</td></tr>
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</section>
+
+			<!-- ==================== TAB 3: CLIENTS ==================== -->
+			<section id="tab-clients" class="tab-panel">
+				<div class="card">
+					<div class="card-head wrap">
+						<div>
+							<h3 data-i18n="clients_title">Thiết bị kết nối mạng LAN / Wi-Fi</h3>
+							<div class="card-sub" id="clients-summary">0 thiết bị · Tổng lưu lượng: ↓ 0 B / ↑ 0 B</div>
+						</div>
+						<input type="search" id="client-search" class="search-input" placeholder="Tìm theo tên, IP, MAC...">
+					</div>
+					<div class="table-wrap">
+						<table class="data-table">
+							<thead>
+								<tr>
+									<th data-i18n="col_device">Thiết bị</th>
+									<th>IPv4</th>
+									<th>MAC</th>
+									<th data-i18n="col_conn">Kết nối</th>
+									<th data-i18n="col_speed">Tốc độ (↓ / ↑)</th>
+									<th data-i18n="col_total">Tổng lưu lượng (↓ / ↑)</th>
+									<th data-i18n="col_status">Trạng thái</th>
+								</tr>
+							</thead>
+							<tbody id="clients-tbody">
+								<tr><td colspan="7" class="muted center">Đang tải...</td></tr>
+							</tbody>
+						</table>
+					</div>
+				</div>
+			</section>
+
+			<!-- ==================== TAB 4: SMS & USSD ==================== -->
+			<section id="tab-sms" class="tab-panel">
+				<div class="grid-2-asym">
+					<!-- SMS Inbox -->
+					<div class="card">
+						<div class="card-head">
+							<div>
+								<h3 data-i18n="sms_inbox">Hộp thư SMS</h3>
+								<div class="card-sub mono" id="sms-storage">Bộ nhớ SIM/ME: 0 / 0</div>
+							</div>
+							<div class="btn-group">
+								<button id="btn-sms-refresh" class="btn btn-sm btn-soft" data-i18n="refresh">Tải lại</button>
+								<button id="btn-sms-clear" class="btn btn-sm btn-danger-soft" data-i18n="delete_all">Xóa hết</button>
+							</div>
+						</div>
+						<div id="sms-list" class="sms-list">
+							<div class="empty-box"><p class="muted" data-i18n="sms_empty">Chưa có tin nhắn SMS nào.</p></div>
+						</div>
+					</div>
+
+					<!-- Compose SMS & USSD -->
+					<div class="stack">
+						<div class="card">
+							<div class="card-head">
+								<h3 data-i18n="sms_compose">Gửi tin nhắn SMS</h3>
+							</div>
+							<form id="sms-form" class="form-stack">
+								<div class="field">
+									<label for="sms-phone" data-i18n="phone_number">Số điện thoại nhận</label>
+									<input id="sms-phone" type="text" placeholder="09xxxxxxxx hoặc 888" required>
+								</div>
+								<div class="field">
+									<label for="sms-body"><span data-i18n="message_content">Nội dung</span> (<span id="sms-char-count">0</span>/320)</label>
+									<textarea id="sms-body" rows="3" maxlength="320" placeholder="Nhập nội dung tin nhắn..." required></textarea>
+								</div>
+								<button type="submit" id="btn-sms-send" class="btn btn-primary" data-i18n="send_sms">Gửi SMS</button>
+							</form>
+						</div>
+
+						<div class="card">
+							<div class="card-head">
+								<h3>USSD (Kiểm tra tài khoản / gói cước)</h3>
+							</div>
+							<div class="preset-row">
+								<button class="chip-btn ussd-preset" data-ussd="*101#">*101#</button>
+								<button class="chip-btn ussd-preset" data-ussd="*102#">*102#</button>
+								<button class="chip-btn ussd-preset" data-ussd="*098#">*098#</button>
+								<button class="chip-btn ussd-preset" data-ussd="*110#">*110#</button>
+							</div>
+							<form id="ussd-form" class="inline-form">
+								<input id="ussd-code" type="text" value="*101#" placeholder="*101#" required>
+								<button type="submit" id="btn-ussd-send" class="btn btn-accent" data-i18n="send">Gửi</button>
+							</form>
+							<pre id="ussd-out" class="console-out small">Kết quả USSD sẽ hiển thị tại đây...</pre>
+						</div>
+					</div>
+				</div>
+			</section>
+
+			<!-- ==================== TAB 5: TOOLS & AT CONSOLE ==================== -->
+			<section id="tab-tools" class="tab-panel">
+				<div class="grid-2">
+					<!-- Hardware & SIM Info -->
+					<div class="card">
+						<div class="card-head">
+							<h3 data-i18n="hw_sim_title">Thông tin Modem &amp; SIM</h3>
+							<button id="btn-toggle-privacy" class="btn btn-sm btn-ghost">Hiện IMEI/ICCID</button>
+						</div>
+						<div class="info-table" id="modem-hw-info"></div>
+					</div>
+
+					<!-- Ping Diagnostics & Power Actions -->
+					<div class="stack">
+						<div class="card">
+							<div class="card-head">
+								<h3 data-i18n="ping_title">Kiểm tra độ trễ (Ping)</h3>
+							</div>
+							<div class="preset-row">
+								<button class="chip-btn ping-preset" data-host="1.1.1.1">1.1.1.1</button>
+								<button class="chip-btn ping-preset" data-host="8.8.8.8">8.8.8.8</button>
+								<button class="chip-btn ping-preset" data-host="vnexpress.net">vnexpress.net</button>
+								<button class="chip-btn ping-preset" data-host="google.com">google.com</button>
+							</div>
+							<form id="ping-form" class="inline-form">
+								<input id="ping-host" type="text" value="1.1.1.1" placeholder="IP hoặc tên miền" required>
+								<button type="submit" id="btn-ping-run" class="btn btn-primary">Ping</button>
+							</form>
+							<div class="ping-stats hidden" id="ping-stats">
+								<div><span>Min</span><strong class="mono" id="p-min">—</strong></div>
+								<div><span>Avg</span><strong class="mono" id="p-avg">—</strong></div>
+								<div><span>Max</span><strong class="mono" id="p-max">—</strong></div>
+								<div><span>Loss</span><strong class="mono" id="p-loss">—</strong></div>
+							</div>
+							<pre id="ping-out" class="console-out small">Chọn host và nhấn Ping để kiểm tra kết nối 5G...</pre>
+						</div>
+
+						<div class="card">
+							<div class="card-head">
+								<h3 data-i18n="power_actions">Điều khiển kết nối &amp; nguồn</h3>
+							</div>
+							<div class="action-grid">
+								<button class="action-tile" data-action="reconnect_5g">
+									<strong>Kết nối lại 5G</strong>
+									<span>Ngắt &amp; cấp lại IP WAN (wwan0)</span>
+								</button>
+								<button class="action-tile warn" data-action="reset_modem">
+									<strong>Khởi động lại Modem</strong>
+									<span>Reset module Sierra EM9191</span>
+								</button>
+								<button class="action-tile danger" data-action="reboot_router">
+									<strong>Khởi động lại Router</strong>
+									<span>Reboot toàn bộ Quantum 5G CPE</span>
+								</button>
+							</div>
+						</div>
+					</div>
+				</div>
+
+				<!-- Interactive AT Command Console -->
+				<div class="card">
+					<div class="card-head">
+						<div>
+							<h3>AT Command Console</h3>
+							<div class="card-sub mono" id="at-port-label">Cổng: /dev/ttyUSB0</div>
+						</div>
+						<button id="btn-at-copy" class="btn btn-sm btn-ghost" data-i18n="copy">Sao chép</button>
+					</div>
+					<div class="preset-row">
+						<button class="chip-btn at-preset" data-at="AT!GSTATUS?">AT!GSTATUS?</button>
+						<button class="chip-btn at-preset" data-at="AT!NRINFO?">AT!NRINFO?</button>
+						<button class="chip-btn at-preset" data-at="AT!LTEINFO?">AT!LTEINFO?</button>
+						<button class="chip-btn at-preset" data-at="AT!PCTEMP?">AT!PCTEMP?</button>
+						<button class="chip-btn at-preset" data-at="AT!BAND?">AT!BAND?</button>
+						<button class="chip-btn at-preset" data-at="AT!SELRAT?">AT!SELRAT?</button>
+						<button class="chip-btn at-preset" data-at="AT+COPS?">AT+COPS?</button>
+						<button class="chip-btn at-preset" data-at="AT+CGDCONT?">AT+CGDCONT?</button>
+						<button class="chip-btn at-preset" data-at="ATI">ATI</button>
+					</div>
+					<form id="at-form" class="inline-form">
+						<input id="at-input" type="text" class="mono" placeholder="Nhập lệnh AT... (ví dụ: AT!GSTATUS?)" required>
+						<button type="submit" id="btn-at-send" class="btn btn-primary" data-i18n="run_cmd">Thực thi</button>
+					</form>
+					<pre id="at-out" class="console-out">Sẵn sàng gửi lệnh AT tới Sierra Wireless EM9191...</pre>
+				</div>
+			</section>
+		</main>
+	</div>
+
+	<script src="app.js?v=1.0"></script>
+</body>
+</html>

@@ -1,0 +1,118 @@
+#!/bin/sh
+# First-boot initialization for Quantum 5G CPE v3 Standalone Web Dashboard & 5G Watchdog
+
+# 1. Configure dedicated uhttpd instance on port 8080
+uci -q delete uhttpd.dashboard
+uci set uhttpd.dashboard=uhttpd
+uci add_list uhttpd.dashboard.listen_http='0.0.0.0:8080'
+uci add_list uhttpd.dashboard.listen_http='[::]:8080'
+uci set uhttpd.dashboard.home='/www/dashboard'
+uci set uhttpd.dashboard.index_page='index.html'
+uci set uhttpd.dashboard.rfc1918_filter='1'
+uci set uhttpd.dashboard.max_requests='10'
+uci set uhttpd.dashboard.max_connections='100'
+uci set uhttpd.dashboard.http_keepalive='20'
+uci set uhttpd.dashboard.tcp_keepalive='1'
+uci set uhttpd.dashboard.ubus_prefix='/ubus'
+uci commit uhttpd
+
+# 1b. Set Dashboard as default page when opening router IP directly (port 80/443)
+# Done in uci-defaults to avoid opkg file clash with luci-base (/www/index.html)
+[ -f /www/index.html ] && [ ! -f /www/index.luci.bak.html ] && cp /www/index.html /www/index.luci.bak.html
+cat > /www/index.html <<'EOF'
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+	<meta charset="UTF-8">
+	<meta http-equiv="Cache-Control" content="no-cache, no-store, must-revalidate" />
+	<meta http-equiv="Pragma" content="no-cache" />
+	<meta http-equiv="Expires" content="0" />
+	<meta http-equiv="refresh" content="0; URL=/dashboard/" />
+	<title>Quantum 5G CPE Dashboard</title>
+	<style>body{background:#f6f8fc;color:#0f172a;font-family:sans-serif;display:grid;place-items:center;min-height:100vh;margin:0}a{color:#0284c7;text-decoration:none;font-weight:700}</style>
+</head>
+<body><a href="/dashboard/">Quantum 5G Dashboard...</a></body>
+</html>
+EOF
+
+mkdir -p /www/5g
+cat > /www/5g/index.html <<'EOF'
+<!DOCTYPE html><html><head><meta http-equiv="refresh" content="0;url=/dashboard/"></head><body><a href="/dashboard/">Quantum 5G Dashboard</a></body></html>
+EOF
+
+# 2. Default 5G Watchdog config (30s ping, auto reboot card + modem)
+if [ ! -f /etc/q5g-watchdog.conf ]; then
+	cat > /etc/q5g-watchdog.conf <<'EOF'
+AUTO_REBOOT_CARD=1
+AUTO_REBOOT_MODEM=1
+INTERVAL=30
+EOF
+fi
+
+# 3. Ensure blocked clients & TTL files exist cleanly
+[ -f /etc/q5g-blocked.json ] || echo '{}' > /etc/q5g-blocked.json
+[ -f /etc/q5g-ttl.json ] || echo '{"enabled":false,"ttl":65,"ipv6":true,"incoming":false,"iface":"wwan0"}' > /etc/q5g-ttl.json
+mkdir -p /etc/nftables.d
+[ -f /etc/nftables.d/90-q5g-block.nft ] || echo '# Managed by Quantum 5G Dashboard' > /etc/nftables.d/90-q5g-block.nft
+[ -f /etc/nftables.d/91-q5g-ttl.nft ] || echo '# Managed by Quantum 5G Dashboard' > /etc/nftables.d/91-q5g-ttl.nft
+
+# 3b. Preserve Dashboard configs across sysupgrade
+for f in /etc/q5g-watchdog.conf /etc/q5g-blocked.json /etc/q5g-ttl.json /etc/nftables.d/90-q5g-block.nft /etc/nftables.d/91-q5g-ttl.nft; do
+	grep -qxF "$f" /etc/sysupgrade.conf 2>/dev/null || echo "$f" >> /etc/sysupgrade.conf
+done
+
+# 4. Optimize dnsmasq cache and 5G interface MTU/DNS if present
+if uci -q get dhcp.@dnsmasq[0] >/dev/null 2>&1; then
+	uci set dhcp.@dnsmasq[0].cachesize='4096'
+	uci commit dhcp
+fi
+
+if uci -q get network.5G >/dev/null 2>&1; then
+	uci set network.5G.mtu='1420'
+	uci set network.5G.peerdns='0'
+	uci -q delete network.5G.dns
+	uci add_list network.5G.dns='1.1.1.1'
+	uci add_list network.5G.dns='8.8.8.8'
+	uci add_list network.5G.dns='113.185.132.90'
+	uci commit network
+fi
+
+# 5. Enable 5G Watchdog & 4G/5G LED services on boot
+/etc/init.d/q5g-watchdog enable 2>/dev/null || true
+/etc/init.d/q5g-led enable 2>/dev/null || true
+
+# 6. Enable cooling fan on GPIO 517 (ZX7981PG) and persist in /etc/rc.local
+if [ -d /sys/class/gpio/gpiochip512 ]; then
+	[ -d /sys/class/gpio/gpio517 ] || echo 517 > /sys/class/gpio/export 2>/dev/null || true
+	if [ -d /sys/class/gpio/gpio517 ]; then
+		echo out > /sys/class/gpio/gpio517/direction 2>/dev/null || true
+		echo 1 > /sys/class/gpio/gpio517/value 2>/dev/null || true
+	fi
+	if [ ! -f /etc/rc.local ]; then
+		printf '[ -d /sys/class/gpio/gpio517 ] || echo 517 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio517/direction\necho 1 > /sys/class/gpio/gpio517/value\nexit 0\n' > /etc/rc.local
+	elif ! grep -q 'gpio517' /etc/rc.local 2>/dev/null; then
+		if grep -q '^exit 0$' /etc/rc.local 2>/dev/null; then
+			sed -i '/^exit 0$/i [ -d /sys/class/gpio/gpio517 ] || echo 517 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio517/direction\necho 1 > /sys/class/gpio/gpio517/value' /etc/rc.local
+		else
+			printf '\n[ -d /sys/class/gpio/gpio517 ] || echo 517 > /sys/class/gpio/export\necho out > /sys/class/gpio/gpio517/direction\necho 1 > /sys/class/gpio/gpio517/value\n' >> /etc/rc.local
+		fi
+	fi
+fi
+
+# 7. Configure LAN/WAN LEDs if unconfigured (ZX7981PG / 5g,cpe,V2)
+led_changed=0
+for spec in "led_lan2:lede:blue:lan2:lan2" "led_lan3:lede:blue:lan3:lan3" "led_wan:lede:blue:wan:wan"; do
+	sec="${spec%%:*}"; rest="${spec#*:}"; sysfs="${rest%:*}"; dev="${spec##*:}"
+	if [ -d "/sys/class/leds/$sysfs" ] && ! uci -q get "system.$sec" >/dev/null 2>&1; then
+		uci set "system.$sec=led"
+		uci set "system.$sec.name=$dev"
+		uci set "system.$sec.sysfs=$sysfs"
+		uci set "system.$sec.trigger=netdev"
+		uci set "system.$sec.dev=$dev"
+		uci set "system.$sec.mode=link tx rx"
+		led_changed=1
+	fi
+done
+[ "$led_changed" = "1" ] && uci commit system
+
+exit 0

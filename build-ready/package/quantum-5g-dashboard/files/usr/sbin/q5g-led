@@ -1,0 +1,157 @@
+#!/bin/sh
+# Quantum 5G CPE v3 — Smart 4G/5G Hardware LED Controller
+# Rules:
+#   - 5G active (NSA EN-DC or SA): green:4g SOLID ON, green:5g BLINK DATA (netdev wwan0)
+#   - 4G only (LTE):               green:4g BLINK DATA (netdev wwan0), green:5g OFF
+#   - Disconnected / No 4G/5G:     green:4g OFF, green:5g OFF
+
+if [ -d /sys/class/leds/green:4g ]; then
+	LED_4G="/sys/class/leds/green:4g"
+elif [ -d /sys/class/leds/lede:blue:4gblue ]; then
+	LED_4G="/sys/class/leds/lede:blue:4gblue"
+else
+	LED_4G=""
+fi
+if [ -d /sys/class/leds/green:5g ]; then
+	LED_5G="/sys/class/leds/green:5g"
+elif [ -d /sys/class/leds/lede:blue:5gblue ]; then
+	LED_5G="/sys/class/leds/lede:blue:5gblue"
+else
+	LED_5G=""
+fi
+INTERVAL=5
+
+last_mode=""
+last_dev=""
+last_ifidx=""
+
+led_off() {
+	local p="$1"
+	[ -d "$p" ] || return 0
+	echo none > "$p/trigger" 2>/dev/null
+	echo 0 > "$p/brightness" 2>/dev/null
+}
+
+led_solid() {
+	local p="$1"
+	[ -d "$p" ] || return 0
+	echo default-on > "$p/trigger" 2>/dev/null
+	echo 1 > "$p/brightness" 2>/dev/null
+}
+
+led_netdev() {
+	local p="$1"
+	local dev="$2"
+	[ -d "$p" ] || return 0
+	echo none > "$p/trigger" 2>/dev/null
+	echo netdev > "$p/trigger" 2>/dev/null
+	echo "$dev" > "$p/device_name" 2>/dev/null
+	echo 1 > "$p/link" 2>/dev/null
+	echo 1 > "$p/tx" 2>/dev/null
+	echo 1 > "$p/rx" 2>/dev/null
+	echo 50 > "$p/interval" 2>/dev/null
+}
+
+get_5g_dev() {
+	local d
+	d="$(ubus call network.interface.5G status 2>/dev/null | jsonfilter -e '@.l3_device' 2>/dev/null)"
+	[ -n "$d" ] && [ -d "/sys/class/net/$d" ] && { echo "$d"; return 0; }
+	[ -d /sys/class/net/wwan0 ] && { echo "wwan0"; return 0; }
+	echo ""
+}
+
+at_gstatus() {
+	[ -c /dev/ttyUSB0 ] || return 1
+	if command -v sms_tool >/dev/null 2>&1; then
+		flock /tmp/q5g-at.lock sms_tool -d /dev/ttyUSB0 at 'AT!GSTATUS?' 2>/dev/null
+	elif command -v atinout >/dev/null 2>&1; then
+		flock /tmp/q5g-at.lock sh -c 'printf "%s\n" "$1" | atinout - /dev/ttyUSB0 - 2>/dev/null' _ 'AT!GSTATUS?'
+	fi
+}
+
+detect_mode() {
+	local dev="$1"
+	[ -n "$dev" ] || { echo "off"; return 0; }
+	[ -d "/sys/class/net/$dev" ] || { echo "off"; return 0; }
+
+	# Require interface UP & carrier present
+	local flags carrier
+	flags="$(cat "/sys/class/net/$dev/flags" 2>/dev/null)"
+	carrier="$(cat "/sys/class/net/$dev/carrier" 2>/dev/null)"
+	[ "$carrier" = "1" ] || { echo "off"; return 0; }
+	[ $((flags & 1)) -eq 1 ] || { echo "off"; return 0; }
+
+	# 1. Primary: ModemManager via jsonfilter
+	local idx mm_json state tech mm_lte=0
+	idx="$(mmcli -L 2>/dev/null | sed -n 's|.*/Modem/\([0-9]*\).*|\1|p' | head -n 1)"
+	if [ -n "$idx" ]; then
+		mm_json="$(mmcli -m "$idx" -J 2>/dev/null)"
+		state="$(jsonfilter -s "$mm_json" -e '@.modem.generic.state' 2>/dev/null)"
+		tech="$(jsonfilter -s "$mm_json" -e '@.modem.generic["access-technologies"][*]' 2>/dev/null)"
+		if [ "$state" != "connected" ]; then
+			echo "off"
+			return 0
+		fi
+		if echo "$tech" | grep -qx '5gnr'; then
+			echo "5g"
+			return 0
+		fi
+		echo "$tech" | grep -qx 'lte' && mm_lte=1
+	fi
+
+	# 2. Verify EN-DC / 5G NSA or fallback via AT!GSTATUS? (ModemManager MBIM often reports only "lte" on EN-DC)
+	local gs
+	gs="$(at_gstatus)"
+	if [ -n "$gs" ]; then
+		if echo "$gs" | grep -qE 'System mode:[[:space:]]*(ENDC|NR5G|5G)|NR5G band:[[:space:]]*n[0-9]'; then
+			echo "5g"
+			return 0
+		fi
+		if echo "$gs" | grep -qE 'System mode:[[:space:]]*LTE'; then
+			echo "4g"
+			return 0
+		fi
+	fi
+
+	[ "$mm_lte" -eq 1 ] && { echo "4g"; return 0; }
+
+	echo "off"
+}
+
+apply_leds() {
+	local mode="$1"
+	local dev="$2"
+	led_off "/sys/class/leds/lede:blue:4gyellow"
+	led_off "/sys/class/leds/lede:blue:5gyellow"
+	case "$mode" in
+		5g)
+			led_solid "$LED_4G"
+			led_netdev "$LED_5G" "$dev"
+			;;
+		4g)
+			led_netdev "$LED_4G" "$dev"
+			led_off "$LED_5G"
+			;;
+		*)
+			led_off "$LED_4G"
+			led_off "$LED_5G"
+			;;
+	esac
+}
+
+while true; do
+	dev="$(get_5g_dev)"
+	ifidx=""
+	[ -n "$dev" ] && ifidx="$(cat "/sys/class/net/$dev/ifindex" 2>/dev/null)"
+	mode="$(detect_mode "$dev")"
+
+	if [ "$mode" != "$last_mode" ] || [ "$dev" != "$last_dev" ] || [ "$ifidx" != "$last_ifidx" ]; then
+		apply_leds "$mode" "$dev"
+		logger -t q5g-led "LED mode -> $mode (dev=${dev:-none})"
+		last_mode="$mode"
+		last_dev="$dev"
+		last_ifidx="$ifidx"
+	fi
+
+	sleep "$INTERVAL"
+done

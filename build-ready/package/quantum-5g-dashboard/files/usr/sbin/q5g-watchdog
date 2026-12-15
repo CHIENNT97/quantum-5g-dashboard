@@ -1,0 +1,222 @@
+#!/bin/sh
+# Quantum 5G CPE v3 — 5G Watchdog: Keep-Alive, Auto Reboot 5G Card & Auto Reboot Modem
+# Flow:
+#   1. Ping multi-target every 15s (Keep-Alive).
+#   2. If 3 consecutive pings fail:
+#      - If AUTO_REBOOT_CARD=1: reset 5G card EM9191 (mmcli -r / AT!RESET), wait ~35s.
+#      - Else: soft reconnect 5G interface (ifdown/ifup 5G), wait ~15s.
+#   3. After card reboot, check ping again:
+#      - If 3 more consecutive pings STILL fail and AUTO_REBOOT_MODEM=1:
+#        (and system uptime >= 180s to prevent infinite boot-loop) -> reboot CPE router!
+
+CONF_FILE="/etc/q5g-watchdog.conf"
+LAST_RECOVER_FILE="/etc/q5g-last-recover"
+STATE_FILE="/tmp/q5g-watchdog.json"
+LOG_FILE="/tmp/q5g-watchdog.log"
+TARGETS="1.1.1.1 8.8.8.8 208.67.222.222"
+INTERVAL=30
+FAIL_THRESHOLD=3
+MIN_UPTIME_FOR_REBOOT=180
+
+AUTO_REBOOT_CARD=1
+AUTO_REBOOT_MODEM=1
+
+fails=0
+stage=0
+recovers=0
+last_recover="Chưa có"
+last_rtt="null"
+status="starting"
+
+[ -f "$LAST_RECOVER_FILE" ] && last_recover="$(cat "$LAST_RECOVER_FILE" 2>/dev/null | head -n 1)"
+[ -z "$last_recover" ] && last_recover="Chưa có"
+
+load_conf() {
+	AUTO_REBOOT_CARD=1
+	AUTO_REBOOT_MODEM=1
+	INTERVAL=30
+	if [ -f "$CONF_FILE" ]; then
+		. "$CONF_FILE" 2>/dev/null
+	fi
+	case "$INTERVAL" in
+		''|*[!0-9]*) INTERVAL=30 ;;
+	esac
+	[ "$INTERVAL" -lt 5 ] && INTERVAL=5
+	[ "$INTERVAL" -gt 300 ] && INTERVAL=300
+}
+
+log_msg() {
+	local ts
+	ts="$(date '+%H:%M:%S %d/%m')"
+	logger -t q5g-watchdog "$1"
+	echo "[$ts] $1" >> "$LOG_FILE"
+	if [ "$(wc -l < "$LOG_FILE" 2>/dev/null || echo 0)" -gt 35 ]; then
+		tail -n 30 "$LOG_FILE" > "${LOG_FILE}.tmp" && mv "${LOG_FILE}.tmp" "$LOG_FILE"
+	fi
+}
+
+enforce_tuning() {
+	for d in /sys/bus/usb/devices/2-1 /sys/bus/usb/devices/usb2; do
+		[ -w "$d/power/control" ] && echo "on" > "$d/power/control" 2>/dev/null
+	done
+	if [ -f /sys/class/net/wwan0/mtu ]; then
+		[ "$(cat /sys/class/net/wwan0/mtu 2>/dev/null)" != "1420" ] && ip link set dev wwan0 mtu 1420 2>/dev/null
+	fi
+}
+
+run_at() {
+	if command -v sms_tool >/dev/null 2>&1; then
+		flock /tmp/q5g-at.lock sms_tool -d /dev/ttyUSB0 at "$1" 2>/dev/null
+	elif command -v atinout >/dev/null 2>&1; then
+		flock /tmp/q5g-at.lock sh -c 'printf "%s\n" "$1" | atinout - /dev/ttyUSB0 - 2>/dev/null' _ "$1"
+	fi
+}
+
+# One-shot fix for Sierra EM9191 Generic firmware: disable broken IMS SMS so SMS sends cleanly over 4G/5G NAS
+ensure_em9191_sms_ready() {
+	[ -c /dev/ttyUSB0 ] || return 0
+	local ims_cfg
+	ims_cfg="$(run_at 'AT!IMSCONFIG?')"
+	if echo "$ims_cfg" | grep -q '!IMSCONFIG:[[:space:]]*1'; then
+		run_at 'AT!ENTERCND="A710"' >/dev/null 2>&1
+		run_at 'AT!IMSCONFIG=0' >/dev/null 2>&1
+		run_at 'AT!SMSDOMAINPREF=0' >/dev/null 2>&1
+		run_at 'AT+CGSMS=2' >/dev/null 2>&1
+		log_msg "Đã tắt IMSCONFIG/SMSDOMAINPREF trên EM9191 để gửi SMS ổn định"
+	fi
+}
+
+get_uptime_sec() {
+	awk '{print int($1)}' /proc/uptime 2>/dev/null || echo 0
+}
+
+write_state() {
+	local now
+	now="$(date +%s)"
+	cat > "${STATE_FILE}.tmp" <<EOF
+{"running":true,"status":"$status","stage":$stage,"fails":$fails,"recovers":$recovers,"last_rtt":$last_rtt,"last_recover":"$last_recover","auto_reboot_card":$AUTO_REBOOT_CARD,"auto_reboot_modem":$AUTO_REBOOT_MODEM,"interval":$INTERVAL,"updated":$now}
+EOF
+	mv "${STATE_FILE}.tmp" "$STATE_FILE"
+}
+
+check_ping() {
+	local host out ms
+	for host in $TARGETS; do
+		out="$(ping -I wwan0 -c 1 -s 16 -W 2 "$host" 2>/dev/null)"
+		if [ $? -eq 0 ]; then
+			ms="$(echo "$out" | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n 1)"
+			[ -n "$ms" ] && last_rtt="$ms" || last_rtt="0"
+			return 0
+		fi
+	done
+	for host in $TARGETS; do
+		out="$(ping -c 1 -s 16 -W 2 "$host" 2>/dev/null)"
+		if [ $? -eq 0 ]; then
+			ms="$(echo "$out" | sed -n 's/.*time=\([0-9.]*\).*/\1/p' | head -n 1)"
+			[ -n "$ms" ] && last_rtt="$ms" || last_rtt="0"
+			return 0
+		fi
+	done
+	return 1
+}
+
+reboot_5g_card() {
+	local idx
+	idx="$(mmcli -L 2>/dev/null | sed -n 's|.*/Modem/\([0-9]*\).*|\1|p' | head -n 1)"
+	if [ -n "$idx" ]; then
+		mmcli -m "$idx" -r >/dev/null 2>&1 || run_at "AT!RESET" >/dev/null 2>&1
+	else
+		run_at "AT!RESET" >/dev/null 2>&1
+	fi
+}
+
+sms_checked=0
+load_conf
+enforce_tuning
+log_msg "Khởi động Watchdog 5G (Chu kỳ: ${INTERVAL}s, Reboot card: $AUTO_REBOOT_CARD, Reboot modem: $AUTO_REBOOT_MODEM)"
+write_state
+
+while true; do
+	load_conf
+	enforce_tuning
+	if [ "$sms_checked" -eq 0 ] && [ -c /dev/ttyUSB0 ]; then
+		ensure_em9191_sms_ready
+		sms_checked=1
+	fi
+
+	if check_ping; then
+		if [ "$fails" -gt 0 ] || [ "$stage" -gt 0 ]; then
+			log_msg "Mạng 5G đã ổn định trở lại (${last_rtt} ms)"
+		fi
+		fails=0
+		stage=0
+		status="online"
+		write_state
+	else
+		fails=$((fails + 1))
+		last_rtt="null"
+		status="degraded"
+		if [ "$stage" -eq 0 ]; then
+			log_msg "Mất mạng lần $fails/$FAIL_THRESHOLD"
+		else
+			log_msg "Sau reboot card, ping kiểm tra thất bại lần $fails/$FAIL_THRESHOLD"
+		fi
+		write_state
+
+		if [ "$fails" -ge "$FAIL_THRESHOLD" ]; then
+			fails=0
+			if [ "$stage" -eq 0 ]; then
+				recovers=$((recovers + 1))
+				if [ "$AUTO_REBOOT_CARD" -eq 1 ]; then
+					stage=1
+					status="reboot_card"
+					last_recover="Reboot Card lúc $(date '+%H:%M %d/%m')"
+					log_msg "Mất mạng 3 lần → Tự động reboot Card 5G (EM9191)..."
+					write_state
+					reboot_5g_card
+					sleep 35
+					ifup 5G >/dev/null 2>&1
+					sleep 10
+					continue
+				else
+					stage=1
+					status="recovering"
+					last_recover="Reconnect 5G lúc $(date '+%H:%M %d/%m')"
+					log_msg "Mất mạng 3 lần → Kết nối lại giao diện 5G..."
+					write_state
+					ifdown 5G >/dev/null 2>&1
+					sleep 3
+					ifup 5G >/dev/null 2>&1
+					sleep 15
+					continue
+				fi
+			else
+				if [ "$AUTO_REBOOT_MODEM" -eq 1 ]; then
+					up_s="$(get_uptime_sec)"
+					if [ "$up_s" -ge "$MIN_UPTIME_FOR_REBOOT" ]; then
+						status="reboot_modem"
+						last_recover="Reboot Modem lúc $(date '+%H:%M %d/%m')"
+						echo "$last_recover" > "$LAST_RECOVER_FILE"
+						log_msg "Ping 3 lần vẫn không có mạng → Tự động REBOOT MODEM (CPE)!"
+						write_state
+						sync
+						sleep 2
+						reboot
+						sleep 30
+					else
+						log_msg "Bỏ qua reboot modem (mới bật ${up_s}s < ${MIN_UPTIME_FOR_REBOOT}s để chống lặp) — thử reboot card lại"
+						stage=0
+						sleep 20
+					fi
+				else
+					log_msg "Tự reboot modem đang tắt — thử phục hồi lại từ đầu"
+					stage=0
+					sleep 20
+				fi
+				continue
+			fi
+		fi
+	fi
+
+	sleep "$INTERVAL"
+done

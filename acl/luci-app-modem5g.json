@@ -1,0 +1,34 @@
+{
+	"luci-app-modem5g": {
+		"description": "Grant access to Quantum 5G CPE Dashboard",
+		"read": {
+			"ubus": {
+				"luci.modem5g": [
+					"status",
+					"modem_info",
+					"public_ip",
+					"ping_test",
+					"sms_list",
+					"wifi_get"
+				]
+			}
+		},
+		"write": {
+			"ubus": {
+				"luci.modem5g": [
+					"sms_send",
+					"sms_delete",
+					"ussd",
+					"at_exec",
+					"set_mode",
+					"set_bands",
+					"action",
+					"wifi_set",
+					"block_client",
+					"watchdog_set",
+					"ttl_set"
+				]
+			}
+		}
+	}
+}
